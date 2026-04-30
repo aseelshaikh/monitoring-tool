@@ -8,7 +8,7 @@
     Falls back to WMI/nvidia-smi if LHM setup fails.
     Updates in-place — no scrolling. Ctrl+C to quit.
 .NOTES
-    powershell -ExecutionPolicy Bypass -File monitor-v2.ps1
+    powershell -ExecutionPolicy Bypass -File monitor.ps1
     First run will download ~2MB LibreHardwareMonitor automatically.
 #>
 
