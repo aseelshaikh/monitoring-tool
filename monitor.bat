@@ -16,10 +16,10 @@ echo        right-click this file and choose "Run as Administrator".
 echo.
 echo   Starting monitor...
 echo.
-powershell.exe -ExecutionPolicy Bypass -NoProfile -File "%~dp0monitor-v2.ps1" %*
+powershell.exe -ExecutionPolicy Bypass -NoProfile -File "%~dp0monitor.ps1" %*
 if %ERRORLEVEL% neq 0 (
     echo.
-    echo   [!] Something went wrong. Make sure monitor-v2.ps1
+    echo   [!] Something went wrong. Make sure monitor.ps1
     echo       is in the same folder as this file.
     echo.
     pause

@@ -28,14 +28,6 @@ On first run it automatically downloads what it needs (~6MB). No manual setup.
 
 It checks for optional tools and tells you what to install if anything's missing.
 
-### Universal (Python on any OS)
-
-If you have Python 3 installed on either Windows or Linux:
-```
-python3 start.py
-```
-It detects your OS and runs the right version.
-
 ---
 
 ## What You'll See
@@ -73,8 +65,7 @@ sudo sensors-detect --auto      # detect your sensors
 |------|-------------|
 | `monitor.bat` | **Windows** — double-click to run |
 | `monitor.sh` | **Linux** — run in terminal |
-| `start.py` | **Universal** — auto-detects OS and runs |
-| `monitor-v2.ps1` | Windows monitor engine (PowerShell) |
+| `monitor.ps1` | Windows monitor engine (PowerShell) |
 | `monitor.py` | Linux monitor engine (Python) |
 
 ---
@@ -104,17 +95,5 @@ A: Install NVIDIA drivers so `nvidia-smi` works.
 
 **Q: Can I uninstall?**
 A: Just delete the folder. On Windows, LHM is stored in `%LOCALAPPDATA%\LibreHardwareMonitor` — delete that too if you want.
-
-Optional refresh interval:
-
-```bash
-python3 monitor.py --interval 0.5
-```
-
-Optional mount point for storage panel:
-
-```bash
-python3 monitor.py --mount /
-```
 
 Press `Ctrl+C` to quit.
