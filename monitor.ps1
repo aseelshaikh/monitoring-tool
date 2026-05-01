@@ -14,8 +14,22 @@
 
 param(
     [double]$Interval = 1.0,
-    [string]$LhmDir   = "$env:LOCALAPPDATA\LibreHardwareMonitor"
+    [string]$LhmDir   = "$env:LOCALAPPDATA\LibreHardwareMonitor",
+    [ValidateSet('classic','matrix','synthwave','nord','dracula')]
+    [string]$Theme    = 'classic'
 )
+
+# ── Themes ───────────────────────────────────────────────────────────────────
+# Default 'classic' preserves the original color scheme so unflagged runs are unchanged.
+
+$THEMES = @{
+    classic   = @{ header='1;36'; tag='1;32'; cpu='1;32'; ram='1;33'; disk='35'; gpu='1;95'; net_down='1;32'; net_up='1;31'; good='1;32'; warn='1;33'; bad='1;31'; battery='1;32'; dim='90' }
+    matrix    = @{ header='1;32'; tag='1;32'; cpu='1;32'; ram='92';   disk='32'; gpu='92';   net_down='1;32'; net_up='92';   good='1;32'; warn='92';   bad='1;32'; battery='92';   dim='2;32' }
+    synthwave = @{ header='1;35'; tag='1;95'; cpu='1;95'; ram='1;96'; disk='35'; gpu='1;95'; net_down='96';   net_up='95';   good='92';   warn='93';   bad='91';   battery='96';   dim='90' }
+    nord      = @{ header='1;94'; tag='1;94'; cpu='1;96'; ram='1;94'; disk='94'; gpu='1;94'; net_down='96';   net_up='94';   good='1;32'; warn='1;33'; bad='1;31'; battery='1;94'; dim='90' }
+    dracula   = @{ header='1;95'; tag='1;95'; cpu='1;92'; ram='1;96'; disk='95'; gpu='1;95'; net_down='92';   net_up='95';   good='1;92'; warn='1;93'; bad='1;91'; battery='92';   dim='90' }
+}
+$script:T = $THEMES[$Theme]
 
 # ── Encoding setup — MUST run before any Unicode output ──────────────────────
 
@@ -603,8 +617,8 @@ function Build-Screen {
 
     # ── Header ──
     $ts = Get-Date -Format "HH:mm:ss"
-    $lhmTag = if ($script:lhmAvailable) { C 'LHM' '1;32' } else { C 'WMI' '90' }
-    $header = " $(C 'WIN MONITOR' '1;36') $($H * 2) $lhmTag $($H * 2) $(C $ts '97') $($H * 2) $(C "up $uptime" '90') $($H * 2) $(C "$cpuNameCache" '90')"
+    $lhmTag = if ($script:lhmAvailable) { C 'LHM' $script:T.tag } else { C 'WMI' $script:T.dim }
+    $header = " $(C 'WIN MONITOR' $script:T.header) $($H * 2) $lhmTag $($H * 2) $(C $ts '97') $($H * 2) $(C "up $uptime" $script:T.dim) $($H * 2) $(C "$cpuNameCache" $script:T.dim)"
     $null = $buf.AppendLine($header)
 
     $leftLines  = [System.Collections.Generic.List[string]]::new()
@@ -621,7 +635,7 @@ function Build-Screen {
     $bar = ProgressBar $cpu ($leftW - 6) $cpuColor "90"
     $leftLines.Add((BoxLine " $bar " $leftW))
 
-    $graph = BrailleGraph $cpuHist $graphW $graphH 100 "1;32"
+    $graph = BrailleGraph $cpuHist $graphW $graphH 100 $script:T.cpu
     foreach ($row in $graph) { $leftLines.Add((BoxLine " $row" $leftW)) }
 
     # Auto-scaled zoom for CPU too
@@ -672,7 +686,7 @@ function Build-Screen {
     $rbar = ProgressBar $ram.Percent ($leftW - 6) $ramColor "90"
     $leftLines.Add((BoxLine " $rbar " $leftW))
 
-    $ramGraph = BrailleGraph $ramHist $graphW $graphH 100 "1;36"
+    $ramGraph = BrailleGraph $ramHist $graphW $graphH 100 $script:T.ram
     foreach ($row in $ramGraph) { $leftLines.Add((BoxLine " $row" $leftW)) }
 
     # Also auto-scaled zoomed view showing small variations
@@ -733,7 +747,7 @@ function Build-Screen {
         $gbar = ProgressBar $gpu.UsagePct ($rightW - 6) $gColor "90"
         $rightLines.Add((BoxLine " $gbar " $rightW))
 
-        $gGraph = BrailleGraph $gpuHist $rGraphW $rGraphH 100 "1;33"
+        $gGraph = BrailleGraph $gpuHist $rGraphW $rGraphH 100 $script:T.gpu
         foreach ($row in $gGraph) { $rightLines.Add((BoxLine " $row" $rightW)) }
 
         # VRAM
@@ -764,10 +778,10 @@ function Build-Screen {
     foreach ($nv in $netDownHist) { if ($nv -gt $nMax) { $nMax = $nv } }
     foreach ($nv in $netUpHist)   { if ($nv -gt $nMax) { $nMax = $nv } }
     $nMax *= 1.1
-    $ndg = BrailleGraph $netDownHist $rGraphW 2 $nMax "1;32"
+    $ndg = BrailleGraph $netDownHist $rGraphW 2 $nMax $script:T.net_down
     foreach ($row in $ndg) { $rightLines.Add((BoxLine " $row" $rightW)) }
     $rightLines.Add((BoxMid $rightW))
-    $nug = BrailleGraph $netUpHist $rGraphW 2 $nMax "1;31"
+    $nug = BrailleGraph $netUpHist $rGraphW 2 $nMax $script:T.net_up
     foreach ($row in $nug) { $rightLines.Add((BoxLine " $row" $rightW)) }
     $rightLines.Add((BoxLine " Total: $(C ([string][char]0x25BC) '32')$(Format-Bytes $net.TotalDown)  $(C ([string][char]0x25B2) '31')$(Format-Bytes $net.TotalUp)" $rightW))
     $rightLines.Add((BoxBot $rightW))
@@ -838,6 +852,25 @@ function Build-Screen {
         $rightLines.Add((BoxBot $rightW))
     }
 
+    # ── Battery box (laptops only; WMI is fast and admin-free) ──
+    try {
+        $bat = Get-CimInstance Win32_Battery -ErrorAction Stop | Select-Object -First 1
+    } catch { $bat = $null }
+    if ($bat) {
+        $rightLines.Add((BoxTop $rightW "BATTERY" $script:T.battery))
+        $batPct = [int]$bat.EstimatedChargeRemaining
+        $batStatusMap = @{ 1='Discharging'; 2='AC'; 3='Full'; 4='Low'; 5='Critical'; 6='Charging'; 7='Charging+High'; 8='Charging+Low'; 9='Charging+Critical'; 10='Undefined'; 11='Partial' }
+        $batStatusName = $batStatusMap[[int]$bat.BatteryStatus]
+        if (-not $batStatusName) { $batStatusName = "Status=$($bat.BatteryStatus)" }
+        if ($batPct -lt 20)      { $batClr = $script:T.bad }
+        elseif ($batPct -lt 50)  { $batClr = $script:T.warn }
+        else                     { $batClr = $script:T.battery }
+        $batBar = ProgressBar $batPct ($rightW - 12) $batClr $script:T.dim
+        $rightLines.Add((BoxLine " $batBar $(C "$batPct%" $batClr)" $rightW))
+        $rightLines.Add((BoxLine " $(C $batStatusName $script:T.dim)" $rightW))
+        $rightLines.Add((BoxBot $rightW))
+    }
+
     # ═══════════════════ MERGE LEFT + RIGHT ═══════════════════
 
     $maxLines = [Math]::Max($leftLines.Count, $rightLines.Count)
@@ -850,7 +883,7 @@ function Build-Screen {
 
     # Footer
     $src = if ($script:lhmAvailable) { "LibreHardwareMonitor" } else { "WMI + nvidia-smi" }
-    $null = $buf.AppendLine(" $(C 'Ctrl+C to quit' '90')  $(C "$($H)$($H)$($H)" '90')  $(C "Source: $src" '90')")
+    $null = $buf.AppendLine(" $(C 'Ctrl+C to quit' $script:T.dim)  $(C "$($H)$($H)$($H)" $script:T.dim)  $(C "Source: $src" $script:T.dim)  $(C "[theme: $Theme]" $script:T.dim)")
 
     $null = $buf.Append("$ESC[J")
 

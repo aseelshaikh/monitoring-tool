@@ -12,6 +12,50 @@ from datetime import datetime
 from typing import Deque, Dict, List, Optional, Tuple
 
 
+THEMES: Dict[str, Dict[str, str]] = {
+    "classic": {
+        "header": "1;36", "label": "1;37", "dim": "90",
+        "cpu": "32", "ram": "36", "disk": "35", "io": "33",
+        "temp": "31", "gpu": "93",
+        "net_down": "32", "net_up": "31",
+        "good": "32", "warn": "33", "bad": "31",
+        "battery": "32",
+    },
+    "matrix": {
+        "header": "1;32", "label": "1;32", "dim": "2;32",
+        "cpu": "32", "ram": "92", "disk": "32", "io": "92",
+        "temp": "32", "gpu": "92",
+        "net_down": "32", "net_up": "92",
+        "good": "32", "warn": "92", "bad": "1;32",
+        "battery": "92",
+    },
+    "synthwave": {
+        "header": "1;35", "label": "1;95", "dim": "90",
+        "cpu": "95", "ram": "96", "disk": "35", "io": "96",
+        "temp": "91", "gpu": "95",
+        "net_down": "96", "net_up": "95",
+        "good": "92", "warn": "93", "bad": "91",
+        "battery": "96",
+    },
+    "nord": {
+        "header": "1;94", "label": "1;97", "dim": "90",
+        "cpu": "96", "ram": "94", "disk": "94", "io": "96",
+        "temp": "91", "gpu": "94",
+        "net_down": "96", "net_up": "94",
+        "good": "32", "warn": "33", "bad": "31",
+        "battery": "94",
+    },
+    "dracula": {
+        "header": "1;95", "label": "1;97", "dim": "90",
+        "cpu": "92", "ram": "96", "disk": "95", "io": "93",
+        "temp": "91", "gpu": "95",
+        "net_down": "92", "net_up": "95",
+        "good": "92", "warn": "93", "bad": "91",
+        "battery": "92",
+    },
+}
+
+
 @dataclass
 class GpuSnapshot:
     name: str
@@ -233,6 +277,35 @@ class Monitor:
             power_watts=parse_float(parts[5]),
         )
 
+    def get_battery_info(self) -> Optional[Dict[str, object]]:
+        base = "/sys/class/power_supply"
+        if not os.path.isdir(base):
+            return None
+        for name in sorted(os.listdir(base)):
+            if not name.startswith("BAT"):
+                continue
+            bdir = os.path.join(base, name)
+            try:
+                with open(os.path.join(bdir, "capacity"), "r", encoding="utf-8") as f:
+                    pct = int(f.read().strip())
+                status = "Unknown"
+                status_path = os.path.join(bdir, "status")
+                if os.path.exists(status_path):
+                    with open(status_path, "r", encoding="utf-8") as f:
+                        status = f.read().strip()
+                power_w: Optional[float] = None
+                power_path = os.path.join(bdir, "power_now")
+                if os.path.exists(power_path):
+                    try:
+                        with open(power_path, "r", encoding="utf-8") as f:
+                            power_w = int(f.read().strip()) / 1_000_000.0
+                    except Exception:
+                        power_w = None
+                return {"name": name, "percent": pct, "status": status, "power_w": power_w}
+            except OSError:
+                continue
+        return None
+
 
 def sparkline(values: Deque[float], width: int = 54, max_value: float = 100.0) -> str:
     bars = " .:-=+*#%@"
@@ -261,7 +334,7 @@ def metric_row(name: str, value: str, graph: str, color_code: str) -> str:
     return f"{name:<10} {value:<30} {color(graph, color_code)}"
 
 
-def render_dashboard(monitor: Monitor, mount_point: str) -> str:
+def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) -> str:
     cpu = monitor.get_cpu_usage()
     ram_percent, ram_used, ram_total = monitor.get_ram_usage()
     disk_percent, disk_used, disk_total = monitor.get_disk_usage(mount_point)
@@ -269,6 +342,7 @@ def render_dashboard(monitor: Monitor, mount_point: str) -> str:
     cpu_temp = monitor.get_cpu_temperature()
     gpu = monitor.get_gpu_snapshot()
     voltages = monitor.get_voltage_readings()
+    battery = monitor.get_battery_info()
 
     monitor.history.cpu.append(cpu)
     monitor.history.ram.append(ram_percent)
@@ -277,17 +351,17 @@ def render_dashboard(monitor: Monitor, mount_point: str) -> str:
     monitor.history.gpu.append(gpu.utilization_percent if gpu and gpu.utilization_percent is not None else 0.0)
 
     lines: List[str] = []
-    lines.append(color(" MONITORING TOOL  |  CPU RAM DISK GPU TEMP VOLTAGES ", "1;36"))
-    lines.append(color(f" Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ", "90"))
+    lines.append(color(" MONITORING TOOL  |  CPU RAM DISK GPU TEMP VOLTAGES ", theme["header"]))
+    lines.append(color(f" Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ", theme["dim"]))
     lines.append("=" * 110)
 
-    lines.append(metric_row("CPU", f"{cpu:5.1f}%", sparkline(monitor.history.cpu, max_value=100), "32"))
+    lines.append(metric_row("CPU", f"{cpu:5.1f}%", sparkline(monitor.history.cpu, max_value=100), theme["cpu"]))
     lines.append(
         metric_row(
             "RAM",
             f"{ram_percent:5.1f}% ({ram_used:.1f}/{ram_total:.1f} GiB)",
             sparkline(monitor.history.ram, max_value=100),
-            "36",
+            theme["ram"],
         )
     )
     lines.append(
@@ -295,7 +369,7 @@ def render_dashboard(monitor: Monitor, mount_point: str) -> str:
             "DISK",
             f"{disk_percent:5.1f}% ({disk_used:.1f}/{disk_total:.1f} GiB)",
             sparkline(monitor.history.disk, max_value=100),
-            "35",
+            theme["disk"],
         )
     )
     lines.append(
@@ -303,7 +377,7 @@ def render_dashboard(monitor: Monitor, mount_point: str) -> str:
             "DISK I/O",
             f"R {read_mb_s:6.1f} MiB/s | W {write_mb_s:6.1f} MiB/s",
             sparkline(monitor.history.disk, max_value=100),
-            "33",
+            theme["io"],
         )
     )
     lines.append(
@@ -311,12 +385,27 @@ def render_dashboard(monitor: Monitor, mount_point: str) -> str:
             "CPU TEMP",
             f"{cpu_temp:.1f} C" if cpu_temp is not None else "N/A",
             sparkline(monitor.history.cpu_temp, max_value=110),
-            "31",
+            theme["temp"],
         )
     )
 
+    if battery is not None:
+        pct = int(battery["percent"])
+        status = str(battery["status"])
+        bat_str = f"{pct:3d}% {status}"
+        if battery.get("power_w") is not None:
+            bat_str += f" ({battery['power_w']:.1f} W)"
+        # Color by health: <20% bad, <50% warn, else good
+        if pct < 20:
+            bat_color = theme["bad"]
+        elif pct < 50:
+            bat_color = theme["warn"]
+        else:
+            bat_color = theme["battery"]
+        lines.append(metric_row("BATTERY", bat_str, "", bat_color))
+
     lines.append("-" * 110)
-    lines.append(color(" GPU ", "1;37"))
+    lines.append(color(" GPU ", theme["label"]))
     if gpu:
         lines.append(f"Name: {gpu.name}")
         lines.append(f"Usage: {gpu.utilization_percent:.1f}%")
@@ -324,12 +413,12 @@ def render_dashboard(monitor: Monitor, mount_point: str) -> str:
             lines.append(f"VRAM: {gpu.memory_used_mb:.0f}/{gpu.memory_total_mb:.0f} MiB")
         lines.append(f"Temp: {gpu.temperature_c:.1f} C" if gpu.temperature_c is not None else "Temp: N/A")
         lines.append(f"Power: {gpu.power_watts:.1f} W" if gpu.power_watts is not None else "Power: N/A")
-        lines.append(f"Graph: {color(sparkline(monitor.history.gpu, max_value=100), '93')}")
+        lines.append(f"Graph: {color(sparkline(monitor.history.gpu, max_value=100), theme['gpu'])}")
     else:
         lines.append("N/A (requires NVIDIA GPU + nvidia-smi)")
 
     lines.append("-" * 110)
-    lines.append(color(" VOLTAGES ", "1;37"))
+    lines.append(color(" VOLTAGES ", theme["label"]))
     if voltages:
         for key, val in voltages.items():
             lines.append(f"{key[-60:]:<60} {val:>7.3f} V")
@@ -337,7 +426,7 @@ def render_dashboard(monitor: Monitor, mount_point: str) -> str:
         lines.append("N/A (install/configure lm-sensors)")
 
     lines.append("=" * 110)
-    lines.append(color(" Ctrl+C to quit ", "90"))
+    lines.append(color(" Ctrl+C to quit ", theme["dim"]))
     return "\n".join(lines)
 
 
@@ -363,16 +452,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Real-time terminal system monitor with graphs.")
     parser.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds")
     parser.add_argument("--mount", type=str, default="/", help="Disk mount point to monitor")
+    parser.add_argument(
+        "--theme",
+        type=str,
+        default="classic",
+        choices=sorted(THEMES.keys()),
+        help="Color theme",
+    )
     args = parser.parse_args()
 
     _check_environment()
 
+    theme = THEMES[args.theme]
     monitor = Monitor()
     interval = max(0.2, args.interval)
 
     try:
         while True:
-            frame = render_dashboard(monitor, args.mount)
+            frame = render_dashboard(monitor, args.mount, theme)
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.write(frame)
             sys.stdout.flush()
