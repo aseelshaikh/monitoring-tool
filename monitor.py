@@ -73,6 +73,8 @@ class History:
         self.disk: Deque[float] = deque(maxlen=size)
         self.gpu: Deque[float] = deque(maxlen=size)
         self.cpu_temp: Deque[float] = deque(maxlen=size)
+        self.net_down: Deque[float] = deque(maxlen=size)
+        self.net_up: Deque[float] = deque(maxlen=size)
 
 
 class Monitor:
@@ -80,9 +82,15 @@ class Monitor:
         self.history = History(size=90)
         self.last_cpu_total = 0
         self.last_cpu_idle = 0
+        self.last_per_cpu: List[Tuple[int, int]] = []
         self.last_disk_bytes: Optional[Tuple[int, int]] = None
         self.last_disk_time: Optional[float] = None
+        self.last_net_bytes: Optional[Tuple[int, int]] = None
+        self.last_net_time: Optional[float] = None
+        self.last_proc_cpu: Dict[int, Tuple[float, float]] = {}
+        self.cpu_count: int = max(os.cpu_count() or 1, 1)
         self._prime_cpu()
+        self._prime_per_cpu()
 
     def _prime_cpu(self) -> None:
         total, idle = self._read_cpu_times()
@@ -107,6 +115,44 @@ class Monitor:
             return 0.0
         busy = max(total_delta - idle_delta, 0)
         return (busy * 100.0) / total_delta
+
+    def _read_per_cpu_times(self) -> List[Tuple[int, int]]:
+        result: List[Tuple[int, int]] = []
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.startswith("cpu"):
+                    break
+                parts = line.split()
+                tag = parts[0]
+                if not (tag.startswith("cpu") and tag[3:].isdigit()):
+                    continue
+                values = [int(x) for x in parts[1:]]
+                if len(values) < 5:
+                    continue
+                idle = values[3] + values[4]
+                total = sum(values)
+                result.append((total, idle))
+        return result
+
+    def _prime_per_cpu(self) -> None:
+        self.last_per_cpu = self._read_per_cpu_times()
+
+    def get_per_cpu_usage(self) -> List[float]:
+        current = self._read_per_cpu_times()
+        if not self.last_per_cpu or len(self.last_per_cpu) != len(current):
+            self.last_per_cpu = current
+            return [0.0] * len(current)
+        out: List[float] = []
+        for (cur_t, cur_i), (last_t, last_i) in zip(current, self.last_per_cpu):
+            td = cur_t - last_t
+            id_ = cur_i - last_i
+            if td <= 0:
+                out.append(0.0)
+            else:
+                busy = max(td - id_, 0)
+                out.append(busy * 100.0 / td)
+        self.last_per_cpu = current
+        return out
 
     def get_ram_usage(self) -> Tuple[float, float, float]:
         mem: Dict[str, int] = {}
@@ -277,6 +323,90 @@ class Monitor:
             power_watts=parse_float(parts[5]),
         )
 
+    def _read_net_bytes(self) -> Tuple[int, int]:
+        rx_total = tx_total = 0
+        try:
+            with open("/proc/net/dev", "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            return 0, 0
+        for line in lines[2:]:
+            if ":" not in line:
+                continue
+            iface, data = line.split(":", 1)
+            iface = iface.strip()
+            if iface == "lo" or iface.startswith(("docker", "br-", "veth", "virbr")):
+                continue
+            parts = data.split()
+            if len(parts) < 16:
+                continue
+            rx_total += int(parts[0])
+            tx_total += int(parts[8])
+        return rx_total, tx_total
+
+    def get_network_rates(self) -> Tuple[float, float, int, int]:
+        """Returns (down_bytes_per_sec, up_bytes_per_sec, total_rx_bytes, total_tx_bytes)."""
+        now = time.time()
+        rx, tx = self._read_net_bytes()
+        if self.last_net_bytes is None or self.last_net_time is None:
+            self.last_net_bytes = (rx, tx)
+            self.last_net_time = now
+            return 0.0, 0.0, rx, tx
+        elapsed = max(now - self.last_net_time, 1e-6)
+        down_bps = max((rx - self.last_net_bytes[0]) / elapsed, 0.0)
+        up_bps = max((tx - self.last_net_bytes[1]) / elapsed, 0.0)
+        self.last_net_bytes = (rx, tx)
+        self.last_net_time = now
+        return down_bps, up_bps, rx, tx
+
+    def get_top_processes(self, n: int = 5) -> List[Dict[str, object]]:
+        now = time.time()
+        clk_tck = float(os.sysconf("SC_CLK_TCK") or 100)
+        page_kib = float(os.sysconf("SC_PAGE_SIZE") or 4096) / 1024.0
+        rows: List[Dict[str, object]] = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return rows
+        seen_pids = set()
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            seen_pids.add(pid)
+            stat_path = f"/proc/{pid}/stat"
+            try:
+                with open(stat_path, "r", encoding="utf-8") as f:
+                    stat = f.read()
+                lparen = stat.find("(")
+                rparen = stat.rfind(")")
+                if lparen < 0 or rparen < 0:
+                    continue
+                comm = stat[lparen + 1:rparen]
+                fields = stat[rparen + 2:].split()
+                # After comm, fields[0] = state. utime=fields[11], stime=fields[12], rss=fields[21] (in pages).
+                if len(fields) < 22:
+                    continue
+                utime = float(fields[11])
+                stime = float(fields[12])
+                cpu_seconds = (utime + stime) / clk_tck
+                rss_kb = float(fields[21]) * page_kib
+            except (OSError, ValueError, IndexError):
+                continue
+            cpu_pct = 0.0
+            prev = self.last_proc_cpu.get(pid)
+            if prev is not None:
+                last_time, last_cpu = prev
+                elapsed = now - last_time
+                if elapsed > 0:
+                    cpu_pct = max((cpu_seconds - last_cpu) / elapsed * 100.0, 0.0)
+            self.last_proc_cpu[pid] = (now, cpu_seconds)
+            rows.append({"pid": pid, "name": comm, "cpu": cpu_pct, "rss_kb": rss_kb})
+        # GC stale entries to keep dict bounded
+        self.last_proc_cpu = {k: v for k, v in self.last_proc_cpu.items() if k in seen_pids}
+        rows.sort(key=lambda r: float(r["cpu"]), reverse=True)
+        return rows[:n]
+
     def get_battery_info(self) -> Optional[Dict[str, object]]:
         base = "/sys/class/power_supply"
         if not os.path.isdir(base):
@@ -326,6 +456,47 @@ def sparkline(values: Deque[float], width: int = 54, max_value: float = 100.0) -
     return "".join(out)
 
 
+def braille_graph(values: Deque[float], width: int, height: int, max_value: float) -> List[str]:
+    """Render values as a multi-row braille graph. Returns `height` lines of length `width`.
+    Each char encodes a 2-col x 4-row dot grid (Unicode U+2800..U+28FF).
+    """
+    l_dots = (0x40, 0x04, 0x02, 0x01)  # left col, bottom -> top
+    r_dots = (0x80, 0x20, 0x10, 0x08)  # right col, bottom -> top
+    total_dot_rows = height * 4
+    data_w = width * 2
+
+    pts = list(values)
+    if len(pts) >= data_w:
+        pts = pts[-data_w:]
+    else:
+        pts = [0.0] * (data_w - len(pts)) + pts
+
+    fill_h = [0] * data_w
+    if max_value > 0:
+        for i, v in enumerate(pts):
+            if v <= 0:
+                continue
+            norm = max(0.0, min(v / max_value, 1.0))
+            fill_h[i] = max(1, round(norm * total_dot_rows))
+
+    rows: List[str] = []
+    for r in range(height):
+        base = (height - 1 - r) * 4
+        chars: List[str] = []
+        for c in range(width):
+            b = 0x2800
+            lh = fill_h[c * 2]
+            rh = fill_h[c * 2 + 1]
+            for k in range(4):
+                if base + k < lh:
+                    b |= l_dots[k]
+                if base + k < rh:
+                    b |= r_dots[k]
+            chars.append(chr(b))
+        rows.append("".join(chars))
+    return rows
+
+
 def color(text: str, code: str) -> str:
     return f"\033[{code}m{text}\033[0m"
 
@@ -334,8 +505,45 @@ def metric_row(name: str, value: str, graph: str, color_code: str) -> str:
     return f"{name:<10} {value:<30} {color(graph, color_code)}"
 
 
+def format_bytes_per_sec(b: float) -> str:
+    units = ("B/s", "KiB/s", "MiB/s", "GiB/s")
+    i = 0
+    v = b
+    while v >= 1024 and i < len(units) - 1:
+        v /= 1024
+        i += 1
+    return f"{v:6.1f} {units[i]}"
+
+
+def format_bytes(b: float) -> str:
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    i = 0
+    v = b
+    while v >= 1024 and i < len(units) - 1:
+        v /= 1024
+        i += 1
+    return f"{v:.1f} {units[i]}"
+
+
+def format_kb(kb: float) -> str:
+    if kb < 1024:
+        return f"{kb:.0f} KiB"
+    if kb < 1024 * 1024:
+        return f"{kb/1024:.1f} MiB"
+    return f"{kb/1024/1024:.2f} GiB"
+
+
+def _per_cpu_color(pct: float, theme: Dict[str, str]) -> str:
+    if pct >= 80:
+        return theme["bad"]
+    if pct >= 50:
+        return theme["warn"]
+    return theme["good"]
+
+
 def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) -> str:
     cpu = monitor.get_cpu_usage()
+    per_cpu = monitor.get_per_cpu_usage()
     ram_percent, ram_used, ram_total = monitor.get_ram_usage()
     disk_percent, disk_used, disk_total = monitor.get_disk_usage(mount_point)
     read_mb_s, write_mb_s = monitor.get_disk_throughput_mb_s()
@@ -343,19 +551,39 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
     gpu = monitor.get_gpu_snapshot()
     voltages = monitor.get_voltage_readings()
     battery = monitor.get_battery_info()
+    down_bps, up_bps, rx_total, tx_total = monitor.get_network_rates()
+    top_procs = monitor.get_top_processes(n=5)
 
     monitor.history.cpu.append(cpu)
     monitor.history.ram.append(ram_percent)
     monitor.history.disk.append(disk_percent)
     monitor.history.cpu_temp.append(cpu_temp if cpu_temp is not None else 0.0)
     monitor.history.gpu.append(gpu.utilization_percent if gpu and gpu.utilization_percent is not None else 0.0)
+    monitor.history.net_down.append(down_bps)
+    monitor.history.net_up.append(up_bps)
+
+    graph_w = 54
+    graph_h = 3
 
     lines: List[str] = []
-    lines.append(color(" MONITORING TOOL  |  CPU RAM DISK GPU TEMP VOLTAGES ", theme["header"]))
+    lines.append(color(" MONITORING TOOL  |  CPU RAM DISK GPU NET TEMP VOLTAGES PROCS ", theme["header"]))
     lines.append(color(f" Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ", theme["dim"]))
     lines.append("=" * 110)
 
+    # ── CPU panel: total + braille graph + per-thread bars ──
     lines.append(metric_row("CPU", f"{cpu:5.1f}%", sparkline(monitor.history.cpu, max_value=100), theme["cpu"]))
+    for row in braille_graph(monitor.history.cpu, graph_w, graph_h, 100.0):
+        lines.append(" " * 11 + " " * 31 + color(row, theme["cpu"]))
+    if per_cpu:
+        chunks: List[str] = []
+        for i, p in enumerate(per_cpu):
+            chunks.append(f"T{i}:" + color(f"{p:4.0f}%", _per_cpu_color(p, theme)))
+        # Wrap to ~6 entries per row
+        per_row = 6
+        for start in range(0, len(chunks), per_row):
+            lines.append("           " + "  ".join(chunks[start:start + per_row]))
+
+    # ── RAM ──
     lines.append(
         metric_row(
             "RAM",
@@ -364,6 +592,10 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
             theme["ram"],
         )
     )
+    for row in braille_graph(monitor.history.ram, graph_w, 2, 100.0):
+        lines.append(" " * 11 + " " * 31 + color(row, theme["ram"]))
+
+    # ── DISK ──
     lines.append(
         metric_row(
             "DISK",
@@ -395,7 +627,6 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
         bat_str = f"{pct:3d}% {status}"
         if battery.get("power_w") is not None:
             bat_str += f" ({battery['power_w']:.1f} W)"
-        # Color by health: <20% bad, <50% warn, else good
         if pct < 20:
             bat_color = theme["bad"]
         elif pct < 50:
@@ -404,6 +635,23 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
             bat_color = theme["battery"]
         lines.append(metric_row("BATTERY", bat_str, "", bat_color))
 
+    # ── NETWORK panel ──
+    lines.append("-" * 110)
+    lines.append(color(" NETWORK ", theme["label"]))
+    lines.append(
+        f"  {color('▼', theme['net_down'])} Down: {color(format_bytes_per_sec(down_bps), theme['net_down'])}   "
+        f"{color('▲', theme['net_up'])} Up:   {color(format_bytes_per_sec(up_bps), theme['net_up'])}   "
+        f"{color('Σ', theme['dim'])} {color(format_bytes(rx_total), theme['dim'])} ↓ / "
+        f"{color(format_bytes(tx_total), theme['dim'])} ↑"
+    )
+    # Auto-scale net graphs to current peak
+    net_max = max(list(monitor.history.net_down) + list(monitor.history.net_up) + [1024.0])
+    for row in braille_graph(monitor.history.net_down, graph_w, 2, net_max):
+        lines.append("    " + color(row, theme["net_down"]))
+    for row in braille_graph(monitor.history.net_up, graph_w, 2, net_max):
+        lines.append("    " + color(row, theme["net_up"]))
+
+    # ── GPU ──
     lines.append("-" * 110)
     lines.append(color(" GPU ", theme["label"]))
     if gpu:
@@ -413,10 +661,33 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
             lines.append(f"VRAM: {gpu.memory_used_mb:.0f}/{gpu.memory_total_mb:.0f} MiB")
         lines.append(f"Temp: {gpu.temperature_c:.1f} C" if gpu.temperature_c is not None else "Temp: N/A")
         lines.append(f"Power: {gpu.power_watts:.1f} W" if gpu.power_watts is not None else "Power: N/A")
-        lines.append(f"Graph: {color(sparkline(monitor.history.gpu, max_value=100), theme['gpu'])}")
+        for row in braille_graph(monitor.history.gpu, graph_w, 2, 100.0):
+            lines.append("  " + color(row, theme["gpu"]))
     else:
         lines.append("N/A (requires NVIDIA GPU + nvidia-smi)")
 
+    # ── PROCESSES ──
+    lines.append("-" * 110)
+    lines.append(color(" PROCESSES (top by CPU) ", theme["label"]))
+    lines.append(
+        color(f"  {'NAME':<24}{'PID':>8}  {'CPU%':>6}  {'RAM':>10}", theme["dim"])
+    )
+    if top_procs:
+        for p in top_procs:
+            name = str(p["name"])[:24]
+            pid = int(p["pid"])
+            cpu_pct = float(p["cpu"])
+            rss_kb = float(p["rss_kb"])
+            cpu_clr = _per_cpu_color(cpu_pct, theme)
+            lines.append(
+                f"  {name:<24}{pid:>8}  "
+                f"{color(f'{cpu_pct:5.1f}%', cpu_clr)}  "
+                f"{color(f'{format_kb(rss_kb):>10}', theme['ram'])}"
+            )
+    else:
+        lines.append("  (no processes readable)")
+
+    # ── VOLTAGES ──
     lines.append("-" * 110)
     lines.append(color(" VOLTAGES ", theme["label"]))
     if voltages:
@@ -426,7 +697,7 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
         lines.append("N/A (install/configure lm-sensors)")
 
     lines.append("=" * 110)
-    lines.append(color(" Ctrl+C to quit ", theme["dim"]))
+    lines.append(color(f" Ctrl+C to quit  [theme: {[k for k,v in THEMES.items() if v is theme][0]}] ", theme["dim"]))
     return "\n".join(lines)
 
 
