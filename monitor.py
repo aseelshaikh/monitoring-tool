@@ -75,6 +75,7 @@ class History:
         self.cpu_temp: Deque[float] = deque(maxlen=size)
         self.net_down: Deque[float] = deque(maxlen=size)
         self.net_up: Deque[float] = deque(maxlen=size)
+        self.tcp_conn: Deque[float] = deque(maxlen=size)
 
 
 class Monitor:
@@ -407,6 +408,57 @@ class Monitor:
         rows.sort(key=lambda r: float(r["cpu"]), reverse=True)
         return rows[:n]
 
+    def get_tcp_established_count(self) -> int:
+        count = 0
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    for line in f.readlines()[1:]:
+                        parts = line.split()
+                        if len(parts) >= 4 and parts[3] == "01":
+                            count += 1
+            except OSError:
+                continue
+        return count
+
+    def get_listening_ports(self, n: int = 8) -> List[Dict[str, str]]:
+        ss = shutil.which("ss")
+        if ss is None:
+            return []
+        try:
+            result = subprocess.run(
+                [ss, "-tunlpH"],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+        except Exception:
+            return []
+        if result.returncode != 0:
+            return []
+
+        import re as _re
+        rows: List[Dict[str, str]] = []
+        seen = set()
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            proto = parts[0]
+            local_addr = parts[4]
+            proc_field = " ".join(parts[6:]) if len(parts) > 6 else ""
+            port = local_addr.rsplit(":", 1)[-1]
+            proc_name = ""
+            pid = ""
+            m = _re.search(r'\(\("([^"]+)",pid=(\d+)', proc_field)
+            if m:
+                proc_name = m.group(1)
+                pid = m.group(2)
+            key = (proto, port)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({"proto": proto, "port": port, "proc": proc_name, "pid": pid})
+        return rows[:n]
+
     def get_battery_info(self) -> Optional[Dict[str, object]]:
         base = "/sys/class/power_supply"
         if not os.path.isdir(base):
@@ -541,6 +593,18 @@ def _per_cpu_color(pct: float, theme: Dict[str, str]) -> str:
     return theme["good"]
 
 
+def status_light(label: str, value: Optional[float], warn: float, crit: float, theme: Dict[str, str]) -> str:
+    if value is None:
+        return f"{color('●', theme['dim'])} {color(label, theme['dim'])}"
+    if value >= crit:
+        c = theme["bad"]
+    elif value >= warn:
+        c = theme["warn"]
+    else:
+        c = theme["good"]
+    return f"{color('●', c)} {label}"
+
+
 def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) -> str:
     cpu = monitor.get_cpu_usage()
     per_cpu = monitor.get_per_cpu_usage()
@@ -553,6 +617,8 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
     battery = monitor.get_battery_info()
     down_bps, up_bps, rx_total, tx_total = monitor.get_network_rates()
     top_procs = monitor.get_top_processes(n=5)
+    tcp_count = monitor.get_tcp_established_count()
+    listeners = monitor.get_listening_ports(n=8)
 
     monitor.history.cpu.append(cpu)
     monitor.history.ram.append(ram_percent)
@@ -561,13 +627,26 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
     monitor.history.gpu.append(gpu.utilization_percent if gpu and gpu.utilization_percent is not None else 0.0)
     monitor.history.net_down.append(down_bps)
     monitor.history.net_up.append(up_bps)
+    monitor.history.tcp_conn.append(float(tcp_count))
 
     graph_w = 54
     graph_h = 3
 
     lines: List[str] = []
-    lines.append(color(" MONITORING TOOL  |  CPU RAM DISK GPU NET TEMP VOLTAGES PROCS ", theme["header"]))
+    lines.append(color(" MONITORING TOOL  |  CPU RAM DISK GPU NET TEMP VOLTAGES PROCS PORTS ", theme["header"]))
     lines.append(color(f" Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ", theme["dim"]))
+
+    # ── Status lights ──
+    lights = [
+        status_light("CPU", cpu, 60, 85, theme),
+        status_light("RAM", ram_percent, 70, 90, theme),
+        status_light("DISK", disk_percent, 80, 95, theme),
+        status_light("TEMP", cpu_temp, 70, 85, theme),
+        status_light("GPU", gpu.utilization_percent if gpu else None, 60, 85, theme),
+        status_light("NET", (down_bps + up_bps) / (1024 * 1024), 50, 200, theme),  # warn at 50 MiB/s, crit 200
+        status_light("CONN", float(tcp_count), 200, 1000, theme),
+    ]
+    lines.append(" " + "   ".join(lights))
     lines.append("=" * 110)
 
     # ── CPU panel: total + braille graph + per-thread bars ──
@@ -638,10 +717,16 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
     # ── NETWORK panel ──
     lines.append("-" * 110)
     lines.append(color(" NETWORK ", theme["label"]))
+    conn_max = max(list(monitor.history.tcp_conn) + [10.0])
+    conn_spark = sparkline(monitor.history.tcp_conn, width=24, max_value=conn_max)
     lines.append(
         f"  {color('▼', theme['net_down'])} Down: {color(format_bytes_per_sec(down_bps), theme['net_down'])}   "
         f"{color('▲', theme['net_up'])} Up:   {color(format_bytes_per_sec(up_bps), theme['net_up'])}   "
-        f"{color('Σ', theme['dim'])} {color(format_bytes(rx_total), theme['dim'])} ↓ / "
+        f"{color('TCP est.', theme['label'])}: {color(f'{tcp_count:>4}', theme['gpu'])} "
+        f"{color(conn_spark, theme['gpu'])}"
+    )
+    lines.append(
+        f"  {color('Σ', theme['dim'])} {color(format_bytes(rx_total), theme['dim'])} ↓ / "
         f"{color(format_bytes(tx_total), theme['dim'])} ↑"
     )
     # Auto-scale net graphs to current peak
@@ -695,6 +780,23 @@ def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) 
             lines.append(f"{key[-60:]:<60} {val:>7.3f} V")
     else:
         lines.append("N/A (install/configure lm-sensors)")
+
+    # ── LISTENING PORTS (security panel) ──
+    lines.append("-" * 110)
+    lines.append(color(" LISTENING PORTS ", theme["label"]))
+    if listeners:
+        lines.append(color(f"  {'PROTO':<6}{'PORT':>8}  {'PROCESS':<24}{'PID':>8}", theme["dim"]))
+        sensitive = {"22", "23", "3389", "5900", "445", "139", "21"}
+        for lp in listeners:
+            proto = lp["proto"]
+            port = lp["port"]
+            proc = (lp["proc"] or "?")[:24]
+            pid_str = lp["pid"] or "-"
+            port_clr = theme["bad"] if port in sensitive else theme["good"]
+            port_cell = color(f"{port:>8}", port_clr)
+            lines.append(f"  {proto:<6}{port_cell}  {proc:<24}{pid_str:>8}")
+    else:
+        lines.append(color("  (install iproute2 for `ss` command to enable)", theme["dim"]))
 
     lines.append("=" * 110)
     lines.append(color(f" Ctrl+C to quit  [theme: {[k for k,v in THEMES.items() if v is theme][0]}] ", theme["dim"]))

@@ -547,6 +547,60 @@ function Get-TopProcesses {
     } catch { return @() }
 }
 
+# ── Security/ops collectors ──────────────────────────────────────────────────
+
+function Get-TcpEstablishedCount {
+    try {
+        return @(Get-NetTCPConnection -State Established -ErrorAction Stop).Count
+    } catch {
+        # Fallback to netstat
+        try {
+            $lines = netstat -an 2>$null | Select-String -Pattern "ESTABLISHED"
+            return @($lines).Count
+        } catch { return 0 }
+    }
+}
+
+function Get-ListeningPorts {
+    param([int]$N = 8)
+    $rows = [System.Collections.Generic.List[hashtable]]::new()
+    try {
+        $conns = Get-NetTCPConnection -State Listen -ErrorAction Stop | Select-Object -First 32
+        $seen = @{}
+        foreach ($c in $conns) {
+            $port = $c.LocalPort
+            if ($seen.ContainsKey("tcp:$port")) { continue }
+            $seen["tcp:$port"] = $true
+            $procName = "?"
+            try {
+                $proc = Get-Process -Id $c.OwningProcess -ErrorAction Stop
+                $procName = $proc.ProcessName
+            } catch { }
+            $rows.Add(@{ Proto='tcp'; Port=$port; Process=$procName; Pid=$c.OwningProcess })
+            if ($rows.Count -ge $N) { break }
+        }
+    } catch { }
+    if ($rows.Count -lt $N) {
+        try {
+            $udps = Get-NetUDPEndpoint -ErrorAction Stop | Select-Object -First 32
+            foreach ($u in $udps) {
+                $port = $u.LocalPort
+                if ($rows | Where-Object { $_.Port -eq $port -and $_.Proto -eq 'udp' }) { continue }
+                $procName = "?"
+                try {
+                    $proc = Get-Process -Id $u.OwningProcess -ErrorAction Stop
+                    $procName = $proc.ProcessName
+                } catch { }
+                $rows.Add(@{ Proto='udp'; Port=$port; Process=$procName; Pid=$u.OwningProcess })
+                if ($rows.Count -ge $N) { break }
+            }
+        } catch { }
+    }
+    return @($rows)
+}
+
+$tcpHist = [System.Collections.Generic.List[double]]::new()
+
 # ── Cache slow data ──────────────────────────────────────────────────────────
 
 $cpuNameCache = Get-CpuName
@@ -620,6 +674,29 @@ function Build-Screen {
     $lhmTag = if ($script:lhmAvailable) { C 'LHM' $script:T.tag } else { C 'WMI' $script:T.dim }
     $header = " $(C 'WIN MONITOR' $script:T.header) $($H * 2) $lhmTag $($H * 2) $(C $ts '97') $($H * 2) $(C "up $uptime" $script:T.dim) $($H * 2) $(C "$cpuNameCache" $script:T.dim)"
     $null = $buf.AppendLine($header)
+
+    # ── Status lights row ──
+    $tcpEst = Get-TcpEstablishedCount
+    Push-Hist $tcpHist $tcpEst
+    function _Light([string]$Label, [double]$Value, [double]$Warn, [double]$Crit) {
+        $clr = if ($Value -ge $Crit) { $script:T.bad } elseif ($Value -ge $Warn) { $script:T.warn } else { $script:T.good }
+        return "$(C ([string][char]0x25CF) $clr) $Label"
+    }
+    $cpuTempForLight = if ($null -ne $cpuTemp) { [double]$cpuTemp } else { 0.0 }
+    $gpuPctForLight  = if ($gpu)               { [double]$gpu.UsagePct } else { 0.0 }
+    $diskBusiest = 0.0
+    foreach ($d in $disks) { if ($d.Pct -gt $diskBusiest) { $diskBusiest = [double]$d.Pct } }
+    $netMiB = ($net.DownBps + $net.UpBps) / 1MB
+    $lights = @(
+        (_Light 'CPU'  $cpu                 60 85),
+        (_Light 'RAM'  $ram.Percent         70 90),
+        (_Light 'DISK' $diskBusiest         80 95),
+        (_Light 'TEMP' $cpuTempForLight     70 85),
+        (_Light 'GPU'  $gpuPctForLight      60 85),
+        (_Light 'NET'  $netMiB              50 200),
+        (_Light 'CONN' $tcpEst              200 1000)
+    ) -join '   '
+    $null = $buf.AppendLine(" $lights")
 
     $leftLines  = [System.Collections.Generic.List[string]]::new()
     $rightLines = [System.Collections.Generic.List[string]]::new()
@@ -773,7 +850,21 @@ function Build-Screen {
 
     # ── Network box ──
     $rightLines.Add((BoxTop $rightW "NETWORK" "34"))
-    $rightLines.Add((BoxLine " $(C ([string][char]0x25BC) '32') Down: $(C (Format-Speed $net.DownBps) '1;32')  $(C ([string][char]0x25B2) '31') Up: $(C (Format-Speed $net.UpBps) '1;31')" $rightW))
+    $rightLines.Add((BoxLine " $(C ([string][char]0x25BC) $script:T.net_down) Down: $(C (Format-Speed $net.DownBps) $script:T.net_down)  $(C ([string][char]0x25B2) $script:T.net_up) Up: $(C (Format-Speed $net.UpBps) $script:T.net_up)" $rightW))
+    # TCP established count + tiny ASCII sparkline
+    $tcpMax = 10.0
+    foreach ($v in $tcpHist) { if ($v -gt $tcpMax) { $tcpMax = $v } }
+    $tcpSparkChars = ' .:-=+*#%@'
+    $tcpSparkW = [Math]::Max(8, $rightW - 24)
+    $tcpArr = $tcpHist.ToArray()
+    if ($tcpArr.Length -gt $tcpSparkW) { $tcpArr = $tcpArr[($tcpArr.Length - $tcpSparkW)..($tcpArr.Length - 1)] }
+    $tcpSb = [System.Text.StringBuilder]::new()
+    foreach ($v in $tcpArr) {
+        $norm = if ($tcpMax -gt 0) { [Math]::Max(0.0, [Math]::Min([double]$v / $tcpMax, 1.0)) } else { 0.0 }
+        $idx = [int]($norm * ($tcpSparkChars.Length - 1))
+        $null = $tcpSb.Append($tcpSparkChars[$idx])
+    }
+    $rightLines.Add((BoxLine " $(C 'TCP est' $script:T.label): $(C "$tcpEst" $script:T.gpu) $(C $tcpSb.ToString() $script:T.gpu)" $rightW))
     $nMax = 1024.0
     foreach ($nv in $netDownHist) { if ($nv -gt $nMax) { $nMax = $nv } }
     foreach ($nv in $netUpHist)   { if ($nv -gt $nMax) { $nMax = $nv } }
@@ -868,6 +959,24 @@ function Build-Screen {
         $batBar = ProgressBar $batPct ($rightW - 12) $batClr $script:T.dim
         $rightLines.Add((BoxLine " $batBar $(C "$batPct%" $batClr)" $rightW))
         $rightLines.Add((BoxLine " $(C $batStatusName $script:T.dim)" $rightW))
+        $rightLines.Add((BoxBot $rightW))
+    }
+
+    # ── Listening Ports box (security panel) ──
+    $listeners = Get-ListeningPorts -N 6
+    if ($listeners.Count -gt 0) {
+        $rightLines.Add((BoxTop $rightW "LISTENING PORTS" $script:T.label))
+        $portHdr = " $(C (PadRight 'PROTO' 6) $script:T.dim)$(C (PadRight 'PORT' 8) $script:T.dim)$(C (PadRight 'PROCESS' ($rightW - 22)) $script:T.dim)$(C 'PID' $script:T.dim)"
+        $rightLines.Add((BoxLine $portHdr $rightW))
+        $sensitivePorts = @('22','23','3389','5900','445','139','21')
+        foreach ($lp in $listeners) {
+            $portStr = "$($lp.Port)"
+            $clr = if ($sensitivePorts -contains $portStr) { $script:T.bad } else { $script:T.good }
+            $procName = "$($lp.Process)"
+            if ($procName.Length -gt ($rightW - 24)) { $procName = $procName.Substring(0, $rightW - 24) }
+            $line = " $(C (PadRight $lp.Proto 6) $script:T.dim)$(C (PadRight $portStr 8) $clr)$(PadRight $procName ($rightW - 22))$(C "$($lp.Pid)" $script:T.dim)"
+            $rightLines.Add((BoxLine $line $rightW))
+        }
         $rightLines.Add((BoxBot $rightW))
     }
 
