@@ -14,22 +14,8 @@
 
 param(
     [double]$Interval = 1.0,
-    [string]$LhmDir   = "$env:LOCALAPPDATA\LibreHardwareMonitor",
-    [ValidateSet('classic','matrix','synthwave','nord','dracula')]
-    [string]$Theme    = 'classic'
+    [string]$LhmDir   = "$env:LOCALAPPDATA\LibreHardwareMonitor"
 )
-
-# ── Themes ───────────────────────────────────────────────────────────────────
-# Default 'classic' preserves the original color scheme so unflagged runs are unchanged.
-
-$THEMES = @{
-    classic   = @{ header='1;36'; tag='1;32'; cpu='1;32'; ram='1;33'; disk='35'; gpu='1;95'; net_down='1;32'; net_up='1;31'; good='1;32'; warn='1;33'; bad='1;31'; battery='1;32'; dim='90' }
-    matrix    = @{ header='1;32'; tag='1;32'; cpu='1;32'; ram='92';   disk='32'; gpu='92';   net_down='1;32'; net_up='92';   good='1;32'; warn='92';   bad='1;32'; battery='92';   dim='2;32' }
-    synthwave = @{ header='1;35'; tag='1;95'; cpu='1;95'; ram='1;96'; disk='35'; gpu='1;95'; net_down='96';   net_up='95';   good='92';   warn='93';   bad='91';   battery='96';   dim='90' }
-    nord      = @{ header='1;94'; tag='1;94'; cpu='1;96'; ram='1;94'; disk='94'; gpu='1;94'; net_down='96';   net_up='94';   good='1;32'; warn='1;33'; bad='1;31'; battery='1;94'; dim='90' }
-    dracula   = @{ header='1;95'; tag='1;95'; cpu='1;92'; ram='1;96'; disk='95'; gpu='1;95'; net_down='92';   net_up='95';   good='1;92'; warn='1;93'; bad='1;91'; battery='92';   dim='90' }
-}
-$script:T = $THEMES[$Theme]
 
 # ── Encoding setup — MUST run before any Unicode output ──────────────────────
 
@@ -547,60 +533,6 @@ function Get-TopProcesses {
     } catch { return @() }
 }
 
-# ── Security/ops collectors ──────────────────────────────────────────────────
-
-function Get-TcpEstablishedCount {
-    try {
-        return @(Get-NetTCPConnection -State Established -ErrorAction Stop).Count
-    } catch {
-        # Fallback to netstat
-        try {
-            $lines = netstat -an 2>$null | Select-String -Pattern "ESTABLISHED"
-            return @($lines).Count
-        } catch { return 0 }
-    }
-}
-
-function Get-ListeningPorts {
-    param([int]$N = 8)
-    $rows = [System.Collections.Generic.List[hashtable]]::new()
-    try {
-        $conns = Get-NetTCPConnection -State Listen -ErrorAction Stop | Select-Object -First 32
-        $seen = @{}
-        foreach ($c in $conns) {
-            $port = $c.LocalPort
-            if ($seen.ContainsKey("tcp:$port")) { continue }
-            $seen["tcp:$port"] = $true
-            $procName = "?"
-            try {
-                $proc = Get-Process -Id $c.OwningProcess -ErrorAction Stop
-                $procName = $proc.ProcessName
-            } catch { }
-            $rows.Add(@{ Proto='tcp'; Port=$port; Process=$procName; Pid=$c.OwningProcess })
-            if ($rows.Count -ge $N) { break }
-        }
-    } catch { }
-    if ($rows.Count -lt $N) {
-        try {
-            $udps = Get-NetUDPEndpoint -ErrorAction Stop | Select-Object -First 32
-            foreach ($u in $udps) {
-                $port = $u.LocalPort
-                if ($rows | Where-Object { $_.Port -eq $port -and $_.Proto -eq 'udp' }) { continue }
-                $procName = "?"
-                try {
-                    $proc = Get-Process -Id $u.OwningProcess -ErrorAction Stop
-                    $procName = $proc.ProcessName
-                } catch { }
-                $rows.Add(@{ Proto='udp'; Port=$port; Process=$procName; Pid=$u.OwningProcess })
-                if ($rows.Count -ge $N) { break }
-            }
-        } catch { }
-    }
-    return @($rows)
-}
-
-$tcpHist = [System.Collections.Generic.List[double]]::new()
-
 # ── Cache slow data ──────────────────────────────────────────────────────────
 
 $cpuNameCache = Get-CpuName
@@ -671,32 +603,9 @@ function Build-Screen {
 
     # ── Header ──
     $ts = Get-Date -Format "HH:mm:ss"
-    $lhmTag = if ($script:lhmAvailable) { C 'LHM' $script:T.tag } else { C 'WMI' $script:T.dim }
-    $header = " $(C 'WIN MONITOR' $script:T.header) $($H * 2) $lhmTag $($H * 2) $(C $ts '97') $($H * 2) $(C "up $uptime" $script:T.dim) $($H * 2) $(C "$cpuNameCache" $script:T.dim)"
+    $lhmTag = if ($script:lhmAvailable) { C 'LHM' '1;32' } else { C 'WMI' '90' }
+    $header = " $(C 'WIN MONITOR' '1;36') $($H * 2) $lhmTag $($H * 2) $(C $ts '97') $($H * 2) $(C "up $uptime" '90') $($H * 2) $(C "$cpuNameCache" '90')"
     $null = $buf.AppendLine($header)
-
-    # ── Status lights row ──
-    $tcpEst = Get-TcpEstablishedCount
-    Push-Hist $tcpHist $tcpEst
-    function _Light([string]$Label, [double]$Value, [double]$Warn, [double]$Crit) {
-        $clr = if ($Value -ge $Crit) { $script:T.bad } elseif ($Value -ge $Warn) { $script:T.warn } else { $script:T.good }
-        return "$(C ([string][char]0x25CF) $clr) $Label"
-    }
-    $cpuTempForLight = if ($null -ne $cpuTemp) { [double]$cpuTemp } else { 0.0 }
-    $gpuPctForLight  = if ($gpu)               { [double]$gpu.UsagePct } else { 0.0 }
-    $diskBusiest = 0.0
-    foreach ($d in $disks) { if ($d.Pct -gt $diskBusiest) { $diskBusiest = [double]$d.Pct } }
-    $netMiB = ($net.DownBps + $net.UpBps) / 1MB
-    $lights = @(
-        (_Light 'CPU'  $cpu                 60 85),
-        (_Light 'RAM'  $ram.Percent         70 90),
-        (_Light 'DISK' $diskBusiest         80 95),
-        (_Light 'TEMP' $cpuTempForLight     70 85),
-        (_Light 'GPU'  $gpuPctForLight      60 85),
-        (_Light 'NET'  $netMiB              50 200),
-        (_Light 'CONN' $tcpEst              200 1000)
-    ) -join '   '
-    $null = $buf.AppendLine(" $lights")
 
     $leftLines  = [System.Collections.Generic.List[string]]::new()
     $rightLines = [System.Collections.Generic.List[string]]::new()
@@ -712,7 +621,7 @@ function Build-Screen {
     $bar = ProgressBar $cpu ($leftW - 6) $cpuColor "90"
     $leftLines.Add((BoxLine " $bar " $leftW))
 
-    $graph = BrailleGraph $cpuHist $graphW $graphH 100 $script:T.cpu
+    $graph = BrailleGraph $cpuHist $graphW $graphH 100 "1;32"
     foreach ($row in $graph) { $leftLines.Add((BoxLine " $row" $leftW)) }
 
     # Auto-scaled zoom for CPU too
@@ -763,7 +672,7 @@ function Build-Screen {
     $rbar = ProgressBar $ram.Percent ($leftW - 6) $ramColor "90"
     $leftLines.Add((BoxLine " $rbar " $leftW))
 
-    $ramGraph = BrailleGraph $ramHist $graphW $graphH 100 $script:T.ram
+    $ramGraph = BrailleGraph $ramHist $graphW $graphH 100 "1;36"
     foreach ($row in $ramGraph) { $leftLines.Add((BoxLine " $row" $leftW)) }
 
     # Also auto-scaled zoomed view showing small variations
@@ -824,7 +733,7 @@ function Build-Screen {
         $gbar = ProgressBar $gpu.UsagePct ($rightW - 6) $gColor "90"
         $rightLines.Add((BoxLine " $gbar " $rightW))
 
-        $gGraph = BrailleGraph $gpuHist $rGraphW $rGraphH 100 $script:T.gpu
+        $gGraph = BrailleGraph $gpuHist $rGraphW $rGraphH 100 "1;33"
         foreach ($row in $gGraph) { $rightLines.Add((BoxLine " $row" $rightW)) }
 
         # VRAM
@@ -850,29 +759,15 @@ function Build-Screen {
 
     # ── Network box ──
     $rightLines.Add((BoxTop $rightW "NETWORK" "34"))
-    $rightLines.Add((BoxLine " $(C ([string][char]0x25BC) $script:T.net_down) Down: $(C (Format-Speed $net.DownBps) $script:T.net_down)  $(C ([string][char]0x25B2) $script:T.net_up) Up: $(C (Format-Speed $net.UpBps) $script:T.net_up)" $rightW))
-    # TCP established count + tiny ASCII sparkline
-    $tcpMax = 10.0
-    foreach ($v in $tcpHist) { if ($v -gt $tcpMax) { $tcpMax = $v } }
-    $tcpSparkChars = ' .:-=+*#%@'
-    $tcpSparkW = [Math]::Max(8, $rightW - 24)
-    $tcpArr = $tcpHist.ToArray()
-    if ($tcpArr.Length -gt $tcpSparkW) { $tcpArr = $tcpArr[($tcpArr.Length - $tcpSparkW)..($tcpArr.Length - 1)] }
-    $tcpSb = [System.Text.StringBuilder]::new()
-    foreach ($v in $tcpArr) {
-        $norm = if ($tcpMax -gt 0) { [Math]::Max(0.0, [Math]::Min([double]$v / $tcpMax, 1.0)) } else { 0.0 }
-        $idx = [int]($norm * ($tcpSparkChars.Length - 1))
-        $null = $tcpSb.Append($tcpSparkChars[$idx])
-    }
-    $rightLines.Add((BoxLine " $(C 'TCP est' $script:T.label): $(C "$tcpEst" $script:T.gpu) $(C $tcpSb.ToString() $script:T.gpu)" $rightW))
+    $rightLines.Add((BoxLine " $(C ([string][char]0x25BC) '32') Down: $(C (Format-Speed $net.DownBps) '1;32')  $(C ([string][char]0x25B2) '31') Up: $(C (Format-Speed $net.UpBps) '1;31')" $rightW))
     $nMax = 1024.0
     foreach ($nv in $netDownHist) { if ($nv -gt $nMax) { $nMax = $nv } }
     foreach ($nv in $netUpHist)   { if ($nv -gt $nMax) { $nMax = $nv } }
     $nMax *= 1.1
-    $ndg = BrailleGraph $netDownHist $rGraphW 2 $nMax $script:T.net_down
+    $ndg = BrailleGraph $netDownHist $rGraphW 2 $nMax "1;32"
     foreach ($row in $ndg) { $rightLines.Add((BoxLine " $row" $rightW)) }
     $rightLines.Add((BoxMid $rightW))
-    $nug = BrailleGraph $netUpHist $rGraphW 2 $nMax $script:T.net_up
+    $nug = BrailleGraph $netUpHist $rGraphW 2 $nMax "1;31"
     foreach ($row in $nug) { $rightLines.Add((BoxLine " $row" $rightW)) }
     $rightLines.Add((BoxLine " Total: $(C ([string][char]0x25BC) '32')$(Format-Bytes $net.TotalDown)  $(C ([string][char]0x25B2) '31')$(Format-Bytes $net.TotalUp)" $rightW))
     $rightLines.Add((BoxBot $rightW))
@@ -943,43 +838,6 @@ function Build-Screen {
         $rightLines.Add((BoxBot $rightW))
     }
 
-    # ── Battery box (laptops only; WMI is fast and admin-free) ──
-    try {
-        $bat = Get-CimInstance Win32_Battery -ErrorAction Stop | Select-Object -First 1
-    } catch { $bat = $null }
-    if ($bat) {
-        $rightLines.Add((BoxTop $rightW "BATTERY" $script:T.battery))
-        $batPct = [int]$bat.EstimatedChargeRemaining
-        $batStatusMap = @{ 1='Discharging'; 2='AC'; 3='Full'; 4='Low'; 5='Critical'; 6='Charging'; 7='Charging+High'; 8='Charging+Low'; 9='Charging+Critical'; 10='Undefined'; 11='Partial' }
-        $batStatusName = $batStatusMap[[int]$bat.BatteryStatus]
-        if (-not $batStatusName) { $batStatusName = "Status=$($bat.BatteryStatus)" }
-        if ($batPct -lt 20)      { $batClr = $script:T.bad }
-        elseif ($batPct -lt 50)  { $batClr = $script:T.warn }
-        else                     { $batClr = $script:T.battery }
-        $batBar = ProgressBar $batPct ($rightW - 12) $batClr $script:T.dim
-        $rightLines.Add((BoxLine " $batBar $(C "$batPct%" $batClr)" $rightW))
-        $rightLines.Add((BoxLine " $(C $batStatusName $script:T.dim)" $rightW))
-        $rightLines.Add((BoxBot $rightW))
-    }
-
-    # ── Listening Ports box (security panel) ──
-    $listeners = Get-ListeningPorts -N 6
-    if ($listeners.Count -gt 0) {
-        $rightLines.Add((BoxTop $rightW "LISTENING PORTS" $script:T.label))
-        $portHdr = " $(C (PadRight 'PROTO' 6) $script:T.dim)$(C (PadRight 'PORT' 8) $script:T.dim)$(C (PadRight 'PROCESS' ($rightW - 22)) $script:T.dim)$(C 'PID' $script:T.dim)"
-        $rightLines.Add((BoxLine $portHdr $rightW))
-        $sensitivePorts = @('22','23','3389','5900','445','139','21')
-        foreach ($lp in $listeners) {
-            $portStr = "$($lp.Port)"
-            $clr = if ($sensitivePorts -contains $portStr) { $script:T.bad } else { $script:T.good }
-            $procName = "$($lp.Process)"
-            if ($procName.Length -gt ($rightW - 24)) { $procName = $procName.Substring(0, $rightW - 24) }
-            $line = " $(C (PadRight $lp.Proto 6) $script:T.dim)$(C (PadRight $portStr 8) $clr)$(PadRight $procName ($rightW - 22))$(C "$($lp.Pid)" $script:T.dim)"
-            $rightLines.Add((BoxLine $line $rightW))
-        }
-        $rightLines.Add((BoxBot $rightW))
-    }
-
     # ═══════════════════ MERGE LEFT + RIGHT ═══════════════════
 
     $maxLines = [Math]::Max($leftLines.Count, $rightLines.Count)
@@ -992,7 +850,7 @@ function Build-Screen {
 
     # Footer
     $src = if ($script:lhmAvailable) { "LibreHardwareMonitor" } else { "WMI + nvidia-smi" }
-    $null = $buf.AppendLine(" $(C 'Ctrl+C to quit' $script:T.dim)  $(C "$($H)$($H)$($H)" $script:T.dim)  $(C "Source: $src" $script:T.dim)  $(C "[theme: $Theme]" $script:T.dim)")
+    $null = $buf.AppendLine(" $(C 'Ctrl+C to quit' '90')  $(C "$($H)$($H)$($H)" '90')  $(C "Source: $src" '90')")
 
     $null = $buf.Append("$ESC[J")
 

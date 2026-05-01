@@ -2,7 +2,9 @@
 import argparse
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -70,17 +72,11 @@ class History:
     def __init__(self, size: int = 90) -> None:
         self.cpu: Deque[float] = deque(maxlen=size)
         self.ram: Deque[float] = deque(maxlen=size)
-        self.disk: Deque[float] = deque(maxlen=size)
-        self.gpu: Deque[float] = deque(maxlen=size)
-        self.cpu_temp: Deque[float] = deque(maxlen=size)
-        self.net_down: Deque[float] = deque(maxlen=size)
-        self.net_up: Deque[float] = deque(maxlen=size)
-        self.tcp_conn: Deque[float] = deque(maxlen=size)
 
 
 class Monitor:
     def __init__(self) -> None:
-        self.history = History(size=90)
+        self.history = History(size=80)
         self.last_cpu_total = 0
         self.last_cpu_idle = 0
         self.last_per_cpu: List[Tuple[int, int]] = []
@@ -108,14 +104,13 @@ class Monitor:
 
     def get_cpu_usage(self) -> float:
         total, idle = self._read_cpu_times()
-        total_delta = total - self.last_cpu_total
-        idle_delta = idle - self.last_cpu_idle
+        td = total - self.last_cpu_total
+        idd = idle - self.last_cpu_idle
         self.last_cpu_total = total
         self.last_cpu_idle = idle
-        if total_delta <= 0:
+        if td <= 0:
             return 0.0
-        busy = max(total_delta - idle_delta, 0)
-        return (busy * 100.0) / total_delta
+        return max(td - idd, 0) * 100.0 / td
 
     def _read_per_cpu_times(self) -> List[Tuple[int, int]]:
         result: List[Tuple[int, int]] = []
@@ -125,7 +120,7 @@ class Monitor:
                     break
                 parts = line.split()
                 tag = parts[0]
-                if not (tag.startswith("cpu") and tag[3:].isdigit()):
+                if not (tag.startswith("cpu") and len(tag) > 3 and tag[3:].isdigit()):
                     continue
                 values = [int(x) for x in parts[1:]]
                 if len(values) < 5:
@@ -150,8 +145,7 @@ class Monitor:
             if td <= 0:
                 out.append(0.0)
             else:
-                busy = max(td - id_, 0)
-                out.append(busy * 100.0 / td)
+                out.append(max(td - id_, 0) * 100.0 / td)
         self.last_per_cpu = current
         return out
 
@@ -182,9 +176,7 @@ class Monitor:
                 lines = f.readlines()
         except OSError:
             return 0.0, 0.0
-
-        read_sectors = 0
-        write_sectors = 0
+        rs = ws = 0
         for line in lines:
             parts = line.split()
             if len(parts) < 14:
@@ -192,140 +184,85 @@ class Monitor:
             dev = parts[2]
             if dev.startswith(("loop", "ram", "sr")):
                 continue
-            read_sectors += int(parts[5])
-            write_sectors += int(parts[9])
-
-        read_bytes = read_sectors * 512
-        write_bytes = write_sectors * 512
-        current = (read_bytes, write_bytes)
-
+            rs += int(parts[5])
+            ws += int(parts[9])
+        rb, wb = rs * 512, ws * 512
+        cur = (rb, wb)
         if self.last_disk_bytes is None or self.last_disk_time is None:
-            self.last_disk_bytes = current
+            self.last_disk_bytes = cur
             self.last_disk_time = now
             return 0.0, 0.0
-
         elapsed = max(now - self.last_disk_time, 1e-6)
-        read_rate = (current[0] - self.last_disk_bytes[0]) / elapsed / (1024**2)
-        write_rate = (current[1] - self.last_disk_bytes[1]) / elapsed / (1024**2)
-        self.last_disk_bytes = current
+        rr = (cur[0] - self.last_disk_bytes[0]) / elapsed / (1024**2)
+        wr = (cur[1] - self.last_disk_bytes[1]) / elapsed / (1024**2)
+        self.last_disk_bytes = cur
         self.last_disk_time = now
-        return max(read_rate, 0.0), max(write_rate, 0.0)
+        return max(rr, 0.0), max(wr, 0.0)
 
     def get_cpu_temperature(self) -> Optional[float]:
-        base = "/sys/class/thermal"
-        if not os.path.isdir(base):
-            return None
-
-        temps: List[float] = []
-        for name in os.listdir(base):
-            if not name.startswith("thermal_zone"):
+        for base in ("/sys/class/thermal", "/sys/class/hwmon"):
+            if not os.path.isdir(base):
                 continue
-            temp_path = os.path.join(base, name, "temp")
-            type_path = os.path.join(base, name, "type")
             try:
-                with open(temp_path, "r", encoding="utf-8") as f:
-                    raw = f.read().strip()
-                val = float(raw)
-                c = val / 1000.0 if val > 1000 else val
-                zone_type = ""
-                if os.path.exists(type_path):
-                    with open(type_path, "r", encoding="utf-8") as f:
-                        zone_type = f.read().strip().lower()
-                if any(x in zone_type for x in ["cpu", "pkg", "x86", "soc", "tctl"]):
-                    temps.append(c)
-            except Exception:
+                names = os.listdir(base)
+            except OSError:
                 continue
-
-        if not temps:
-            return None
-        return max(temps)
-
-    def get_voltage_readings(self) -> Dict[str, float]:
-        if shutil.which("sensors") is None:
-            return {}
-
-        try:
-            result = subprocess.run(
-                ["sensors", "-j"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-        except Exception:
-            return {}
-
-        if result.returncode != 0 or not result.stdout.strip():
-            return {}
-
-        try:
-            payload = json.loads(result.stdout)
-        except json.JSONDecodeError:
-            return {}
-
-        voltages: Dict[str, float] = {}
-
-        def walk(node: object, path: List[str]) -> None:
-            if isinstance(node, dict):
-                for key, value in node.items():
-                    key_l = key.lower()
-                    if isinstance(value, (int, float)):
-                        if key_l.endswith("_input") or key_l.startswith("in") or "vcore" in key_l:
-                            label = ".".join(path + [key]).replace("_input", "")
-                            v = float(value)
-                            if 0.0 < v < 20.0:
-                                voltages[label] = v
-                    walk(value, path + [key])
-
-        walk(payload, [])
-        return dict(sorted(voltages.items())[:8])
+            for name in names:
+                if base.endswith("thermal") and not name.startswith("thermal_zone"):
+                    continue
+                temp_path = os.path.join(base, name, "temp")
+                type_path = os.path.join(base, name, "type")
+                if not os.path.exists(temp_path):
+                    # hwmon uses temp*_input
+                    try:
+                        for f in os.listdir(os.path.join(base, name)):
+                            if re.match(r"temp\d+_input$", f):
+                                temp_path = os.path.join(base, name, f)
+                                break
+                    except OSError:
+                        continue
+                try:
+                    with open(temp_path, "r", encoding="utf-8") as f:
+                        raw = f.read().strip()
+                    val = float(raw)
+                    c = val / 1000.0 if val > 1000 else val
+                    zone_type = ""
+                    if os.path.exists(type_path):
+                        with open(type_path, "r", encoding="utf-8") as f:
+                            zone_type = f.read().strip().lower()
+                    if (any(x in zone_type for x in ["cpu", "pkg", "x86", "soc", "tctl"])
+                            or "thermal" not in base):
+                        return c
+                except Exception:
+                    continue
+        return None
 
     def get_gpu_snapshot(self) -> Optional[GpuSnapshot]:
         if shutil.which("nvidia-smi") is None:
             return None
-        query = (
-            "name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw"
-        )
         try:
-            result = subprocess.run(
-                [
-                    "nvidia-smi",
-                    f"--query-gpu={query}",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
+            r = subprocess.run(
+                ["nvidia-smi",
+                 "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2, check=False,
             )
         except Exception:
             return None
-
-        if result.returncode != 0 or not result.stdout.strip():
+        if r.returncode != 0 or not r.stdout.strip():
             return None
-
-        first = result.stdout.strip().splitlines()[0]
-        parts = [p.strip() for p in first.split(",")]
+        parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
         if len(parts) < 6:
             return None
-
-        def parse_float(s: str) -> Optional[float]:
+        def _f(s: str) -> Optional[float]:
             try:
                 return float(s)
             except ValueError:
                 return None
-
-        return GpuSnapshot(
-            name=parts[0],
-            utilization_percent=parse_float(parts[1]),
-            memory_used_mb=parse_float(parts[2]),
-            memory_total_mb=parse_float(parts[3]),
-            temperature_c=parse_float(parts[4]),
-            power_watts=parse_float(parts[5]),
-        )
+        return GpuSnapshot(parts[0], _f(parts[1]), _f(parts[2]), _f(parts[3]), _f(parts[4]), _f(parts[5]))
 
     def _read_net_bytes(self) -> Tuple[int, int]:
-        rx_total = tx_total = 0
+        rx = tx = 0
         try:
             with open("/proc/net/dev", "r", encoding="utf-8") as f:
                 lines = f.readlines()
@@ -341,12 +278,11 @@ class Monitor:
             parts = data.split()
             if len(parts) < 16:
                 continue
-            rx_total += int(parts[0])
-            tx_total += int(parts[8])
-        return rx_total, tx_total
+            rx += int(parts[0])
+            tx += int(parts[8])
+        return rx, tx
 
     def get_network_rates(self) -> Tuple[float, float, int, int]:
-        """Returns (down_bytes_per_sec, up_bytes_per_sec, total_rx_bytes, total_tx_bytes)."""
         now = time.time()
         rx, tx = self._read_net_bytes()
         if self.last_net_bytes is None or self.last_net_time is None:
@@ -354,109 +290,95 @@ class Monitor:
             self.last_net_time = now
             return 0.0, 0.0, rx, tx
         elapsed = max(now - self.last_net_time, 1e-6)
-        down_bps = max((rx - self.last_net_bytes[0]) / elapsed, 0.0)
-        up_bps = max((tx - self.last_net_bytes[1]) / elapsed, 0.0)
+        d = max((rx - self.last_net_bytes[0]) / elapsed, 0.0)
+        u = max((tx - self.last_net_bytes[1]) / elapsed, 0.0)
         self.last_net_bytes = (rx, tx)
         self.last_net_time = now
-        return down_bps, up_bps, rx, tx
-
-    def get_top_processes(self, n: int = 5) -> List[Dict[str, object]]:
-        now = time.time()
-        clk_tck = float(os.sysconf("SC_CLK_TCK") or 100)
-        page_kib = float(os.sysconf("SC_PAGE_SIZE") or 4096) / 1024.0
-        rows: List[Dict[str, object]] = []
-        try:
-            entries = os.listdir("/proc")
-        except OSError:
-            return rows
-        seen_pids = set()
-        for entry in entries:
-            if not entry.isdigit():
-                continue
-            pid = int(entry)
-            seen_pids.add(pid)
-            stat_path = f"/proc/{pid}/stat"
-            try:
-                with open(stat_path, "r", encoding="utf-8") as f:
-                    stat = f.read()
-                lparen = stat.find("(")
-                rparen = stat.rfind(")")
-                if lparen < 0 or rparen < 0:
-                    continue
-                comm = stat[lparen + 1:rparen]
-                fields = stat[rparen + 2:].split()
-                # After comm, fields[0] = state. utime=fields[11], stime=fields[12], rss=fields[21] (in pages).
-                if len(fields) < 22:
-                    continue
-                utime = float(fields[11])
-                stime = float(fields[12])
-                cpu_seconds = (utime + stime) / clk_tck
-                rss_kb = float(fields[21]) * page_kib
-            except (OSError, ValueError, IndexError):
-                continue
-            cpu_pct = 0.0
-            prev = self.last_proc_cpu.get(pid)
-            if prev is not None:
-                last_time, last_cpu = prev
-                elapsed = now - last_time
-                if elapsed > 0:
-                    cpu_pct = max((cpu_seconds - last_cpu) / elapsed * 100.0, 0.0)
-            self.last_proc_cpu[pid] = (now, cpu_seconds)
-            rows.append({"pid": pid, "name": comm, "cpu": cpu_pct, "rss_kb": rss_kb})
-        # GC stale entries to keep dict bounded
-        self.last_proc_cpu = {k: v for k, v in self.last_proc_cpu.items() if k in seen_pids}
-        rows.sort(key=lambda r: float(r["cpu"]), reverse=True)
-        return rows[:n]
+        return d, u, rx, tx
 
     def get_tcp_established_count(self) -> int:
-        count = 0
+        c = 0
         for path in ("/proc/net/tcp", "/proc/net/tcp6"):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     for line in f.readlines()[1:]:
                         parts = line.split()
                         if len(parts) >= 4 and parts[3] == "01":
-                            count += 1
+                            c += 1
             except OSError:
                 continue
-        return count
+        return c
 
-    def get_listening_ports(self, n: int = 8) -> List[Dict[str, str]]:
+    def get_top_processes(self, n: int = 5) -> List[Dict[str, object]]:
+        now = time.time()
+        clk = float(os.sysconf("SC_CLK_TCK") or 100)
+        page_kib = float(os.sysconf("SC_PAGE_SIZE") or 4096) / 1024.0
+        rows: List[Dict[str, object]] = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return rows
+        seen = set()
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            seen.add(pid)
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+                    stat = f.read()
+                lp = stat.find("(")
+                rp = stat.rfind(")")
+                if lp < 0 or rp < 0:
+                    continue
+                comm = stat[lp + 1:rp]
+                fields = stat[rp + 2:].split()
+                if len(fields) < 22:
+                    continue
+                cpu_s = (float(fields[11]) + float(fields[12])) / clk
+                rss_kb = float(fields[21]) * page_kib
+            except (OSError, ValueError, IndexError):
+                continue
+            cpu_pct = 0.0
+            prev = self.last_proc_cpu.get(pid)
+            if prev is not None:
+                lt, lc = prev
+                el = now - lt
+                if el > 0:
+                    cpu_pct = max((cpu_s - lc) / el * 100.0, 0.0)
+            self.last_proc_cpu[pid] = (now, cpu_s)
+            rows.append({"pid": pid, "name": comm, "cpu": cpu_pct, "rss_kb": rss_kb})
+        self.last_proc_cpu = {k: v for k, v in self.last_proc_cpu.items() if k in seen}
+        rows.sort(key=lambda r: float(r["cpu"]), reverse=True)
+        return rows[:n]
+
+    def get_listening_ports(self, n: int = 6) -> List[Dict[str, str]]:
         ss = shutil.which("ss")
         if ss is None:
             return []
         try:
-            result = subprocess.run(
-                [ss, "-tunlpH"],
-                capture_output=True, text=True, timeout=2, check=False,
-            )
+            r = subprocess.run([ss, "-tunlpH"],
+                               capture_output=True, text=True, timeout=1, check=False)
         except Exception:
             return []
-        if result.returncode != 0:
+        if r.returncode != 0:
             return []
-
-        import re as _re
         rows: List[Dict[str, str]] = []
-        seen = set()
-        for line in result.stdout.splitlines():
+        seen: set = set()
+        for line in r.stdout.splitlines():
             parts = line.split()
             if len(parts) < 5:
                 continue
             proto = parts[0]
-            local_addr = parts[4]
+            port = parts[4].rsplit(":", 1)[-1]
             proc_field = " ".join(parts[6:]) if len(parts) > 6 else ""
-            port = local_addr.rsplit(":", 1)[-1]
-            proc_name = ""
-            pid = ""
-            m = _re.search(r'\(\("([^"]+)",pid=(\d+)', proc_field)
-            if m:
-                proc_name = m.group(1)
-                pid = m.group(2)
+            m = re.search(r'\(\("([^"]+)"', proc_field)
+            proc = m.group(1) if m else "?"
             key = (proto, port)
             if key in seen:
                 continue
             seen.add(key)
-            rows.append({"proto": proto, "port": port, "proc": proc_name, "pid": pid})
+            rows.append({"proto": proto, "port": port, "proc": proc})
         return rows[:n]
 
     def get_battery_info(self) -> Optional[Dict[str, object]]:
@@ -466,389 +388,300 @@ class Monitor:
         for name in sorted(os.listdir(base)):
             if not name.startswith("BAT"):
                 continue
-            bdir = os.path.join(base, name)
+            d = os.path.join(base, name)
             try:
-                with open(os.path.join(bdir, "capacity"), "r", encoding="utf-8") as f:
+                with open(os.path.join(d, "capacity")) as f:
                     pct = int(f.read().strip())
                 status = "Unknown"
-                status_path = os.path.join(bdir, "status")
-                if os.path.exists(status_path):
-                    with open(status_path, "r", encoding="utf-8") as f:
+                if os.path.exists(os.path.join(d, "status")):
+                    with open(os.path.join(d, "status")) as f:
                         status = f.read().strip()
-                power_w: Optional[float] = None
-                power_path = os.path.join(bdir, "power_now")
-                if os.path.exists(power_path):
-                    try:
-                        with open(power_path, "r", encoding="utf-8") as f:
-                            power_w = int(f.read().strip()) / 1_000_000.0
-                    except Exception:
-                        power_w = None
-                return {"name": name, "percent": pct, "status": status, "power_w": power_w}
+                return {"percent": pct, "status": status}
             except OSError:
                 continue
         return None
 
-
-def sparkline(values: Deque[float], width: int = 54, max_value: float = 100.0) -> str:
-    bars = " .:-=+*#%@"
-    if not values:
-        return " " * width
-
-    points = list(values)
-    if len(points) > width:
-        points = points[-width:]
-    else:
-        points = [points[0]] * (width - len(points)) + points
-
-    out = []
-    for v in points:
-        norm = 0.0 if max_value <= 0 else max(0.0, min(v / max_value, 1.0))
-        idx = int(norm * (len(bars) - 1))
-        out.append(bars[idx])
-    return "".join(out)
-
-
-def braille_graph(values: Deque[float], width: int, height: int, max_value: float) -> List[str]:
-    """Render values as a multi-row braille graph. Returns `height` lines of length `width`.
-    Each char encodes a 2-col x 4-row dot grid (Unicode U+2800..U+28FF).
-    """
-    l_dots = (0x40, 0x04, 0x02, 0x01)  # left col, bottom -> top
-    r_dots = (0x80, 0x20, 0x10, 0x08)  # right col, bottom -> top
-    total_dot_rows = height * 4
-    data_w = width * 2
-
-    pts = list(values)
-    if len(pts) >= data_w:
-        pts = pts[-data_w:]
-    else:
-        pts = [0.0] * (data_w - len(pts)) + pts
-
-    fill_h = [0] * data_w
-    if max_value > 0:
-        for i, v in enumerate(pts):
-            if v <= 0:
-                continue
-            norm = max(0.0, min(v / max_value, 1.0))
-            fill_h[i] = max(1, round(norm * total_dot_rows))
-
-    rows: List[str] = []
-    for r in range(height):
-        base = (height - 1 - r) * 4
-        chars: List[str] = []
-        for c in range(width):
-            b = 0x2800
-            lh = fill_h[c * 2]
-            rh = fill_h[c * 2 + 1]
-            for k in range(4):
-                if base + k < lh:
-                    b |= l_dots[k]
-                if base + k < rh:
-                    b |= r_dots[k]
-            chars.append(chr(b))
-        rows.append("".join(chars))
-    return rows
+    def get_uptime(self) -> str:
+        try:
+            with open("/proc/uptime") as f:
+                secs = float(f.read().split()[0])
+        except (OSError, ValueError):
+            return "?"
+        d, secs = divmod(int(secs), 86400)
+        h, secs = divmod(secs, 3600)
+        m, _ = divmod(secs, 60)
+        if d:
+            return f"{d}d {h}h"
+        if h:
+            return f"{h}h {m}m"
+        return f"{m}m"
 
 
 def color(text: str, code: str) -> str:
-    return f"\033[{code}m{text}\033[0m"
+    return f"\x1b[{code}m{text}\x1b[0m"
 
 
-def metric_row(name: str, value: str, graph: str, color_code: str) -> str:
-    return f"{name:<10} {value:<30} {color(graph, color_code)}"
+def visible_len(s: str) -> int:
+    return len(re.sub(r"\x1b\[[0-9;]*m", "", s))
 
 
-def format_bytes_per_sec(b: float) -> str:
-    units = ("B/s", "KiB/s", "MiB/s", "GiB/s")
-    i = 0
-    v = b
-    while v >= 1024 and i < len(units) - 1:
-        v /= 1024
-        i += 1
-    return f"{v:6.1f} {units[i]}"
+def progress_bar(pct: float, width: int, fill_color: str, empty_color: str) -> str:
+    pct = max(0.0, min(pct, 100.0))
+    filled = int(round(pct / 100.0 * width))
+    return color("█" * filled, fill_color) + color("░" * (width - filled), empty_color)
 
 
-def format_bytes(b: float) -> str:
-    units = ("B", "KiB", "MiB", "GiB", "TiB")
-    i = 0
-    v = b
-    while v >= 1024 and i < len(units) - 1:
-        v /= 1024
-        i += 1
-    return f"{v:.1f} {units[i]}"
-
-
-def format_kb(kb: float) -> str:
-    if kb < 1024:
-        return f"{kb:.0f} KiB"
-    if kb < 1024 * 1024:
-        return f"{kb/1024:.1f} MiB"
-    return f"{kb/1024/1024:.2f} GiB"
-
-
-def _per_cpu_color(pct: float, theme: Dict[str, str]) -> str:
-    if pct >= 80:
-        return theme["bad"]
-    if pct >= 50:
-        return theme["warn"]
-    return theme["good"]
-
-
-def status_light(label: str, value: Optional[float], warn: float, crit: float, theme: Dict[str, str]) -> str:
-    if value is None:
-        return f"{color('●', theme['dim'])} {color(label, theme['dim'])}"
-    if value >= crit:
-        c = theme["bad"]
-    elif value >= warn:
-        c = theme["warn"]
+def sparkline(values: List[float], width: int, max_val: float) -> str:
+    bars = " ▁▂▃▄▅▆▇█"
+    if not values:
+        return " " * width
+    pts = list(values)
+    if len(pts) > width:
+        pts = pts[-width:]
     else:
-        c = theme["good"]
-    return f"{color('●', c)} {label}"
+        pts = [pts[0]] * (width - len(pts)) + pts
+    out = []
+    for v in pts:
+        norm = 0.0 if max_val <= 0 else max(0.0, min(v / max_val, 1.0))
+        out.append(bars[int(norm * (len(bars) - 1))])
+    return "".join(out)
 
 
-def render_dashboard(monitor: Monitor, mount_point: str, theme: Dict[str, str]) -> str:
+def status_dot(value: Optional[float], warn: float, crit: float, theme: Dict[str, str]) -> str:
+    if value is None:
+        return color("●", theme["dim"])
+    if value >= crit:
+        return color("●", theme["bad"])
+    if value >= warn:
+        return color("●", theme["warn"])
+    return color("●", theme["good"])
+
+
+def fmt_bps(b: float) -> str:
+    units = ("B", "K", "M", "G")
+    i, v = 0, b
+    while v >= 1024 and i < len(units) - 1:
+        v /= 1024
+        i += 1
+    return f"{v:5.1f}{units[i]}/s"
+
+
+def fmt_bytes(b: float) -> str:
+    units = ("B", "K", "M", "G", "T")
+    i, v = 0, b
+    while v >= 1024 and i < len(units) - 1:
+        v /= 1024
+        i += 1
+    return f"{v:.1f}{units[i]}"
+
+
+def fmt_kb(kb: float) -> str:
+    if kb < 1024:
+        return f"{kb:.0f}K"
+    if kb < 1024 * 1024:
+        return f"{kb/1024:.0f}M"
+    return f"{kb/1024/1024:.1f}G"
+
+
+def truncate(s: str, w: int) -> str:
+    """Truncate a possibly-ANSI-colored string to visible width w."""
+    if visible_len(s) <= w:
+        return s
+    # Strip color and just truncate plain text — simpler than ANSI-aware truncation
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", s)
+    return plain[:w]
+
+
+def render(monitor: Monitor, theme: Dict[str, str], theme_name: str,
+           term_w: int, mount: str) -> str:
     cpu = monitor.get_cpu_usage()
     per_cpu = monitor.get_per_cpu_usage()
-    ram_percent, ram_used, ram_total = monitor.get_ram_usage()
-    disk_percent, disk_used, disk_total = monitor.get_disk_usage(mount_point)
-    read_mb_s, write_mb_s = monitor.get_disk_throughput_mb_s()
+    ram_pct, ram_used, ram_total = monitor.get_ram_usage()
+    disk_pct, disk_used, disk_total = monitor.get_disk_usage(mount)
+    rd, wr = monitor.get_disk_throughput_mb_s()
     cpu_temp = monitor.get_cpu_temperature()
     gpu = monitor.get_gpu_snapshot()
-    voltages = monitor.get_voltage_readings()
-    battery = monitor.get_battery_info()
-    down_bps, up_bps, rx_total, tx_total = monitor.get_network_rates()
-    top_procs = monitor.get_top_processes(n=5)
-    tcp_count = monitor.get_tcp_established_count()
-    listeners = monitor.get_listening_ports(n=8)
+    bat = monitor.get_battery_info()
+    dn_bps, up_bps, rx_total, tx_total = monitor.get_network_rates()
+    tcp_est = monitor.get_tcp_established_count()
+    procs = monitor.get_top_processes(n=5)
+    ports = monitor.get_listening_ports(n=6)
+    uptime = monitor.get_uptime()
 
     monitor.history.cpu.append(cpu)
-    monitor.history.ram.append(ram_percent)
-    monitor.history.disk.append(disk_percent)
-    monitor.history.cpu_temp.append(cpu_temp if cpu_temp is not None else 0.0)
-    monitor.history.gpu.append(gpu.utilization_percent if gpu and gpu.utilization_percent is not None else 0.0)
-    monitor.history.net_down.append(down_bps)
-    monitor.history.net_up.append(up_bps)
-    monitor.history.tcp_conn.append(float(tcp_count))
+    monitor.history.ram.append(ram_pct)
 
-    graph_w = 54
-    graph_h = 3
+    width = max(80, min(term_w, 140))
+    bar_w = max(10, min(20, width // 6))
+    spark_w = max(10, min(30, width - 50))
 
-    lines: List[str] = []
-    lines.append(color(" MONITORING TOOL  |  CPU RAM DISK GPU NET TEMP VOLTAGES PROCS PORTS ", theme["header"]))
-    lines.append(color(f" Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ", theme["dim"]))
+    L: List[str] = []
 
-    # ── Status lights ──
-    lights = [
-        status_light("CPU", cpu, 60, 85, theme),
-        status_light("RAM", ram_percent, 70, 90, theme),
-        status_light("DISK", disk_percent, 80, 95, theme),
-        status_light("TEMP", cpu_temp, 70, 85, theme),
-        status_light("GPU", gpu.utilization_percent if gpu else None, 60, 85, theme),
-        status_light("NET", (down_bps + up_bps) / (1024 * 1024), 50, 200, theme),  # warn at 50 MiB/s, crit 200
-        status_light("CONN", float(tcp_count), 200, 1000, theme),
-    ]
-    lines.append(" " + "   ".join(lights))
-    lines.append("=" * 110)
+    # 1: header
+    title = color(" MONITOR ", theme["header"])
+    ts = color(datetime.now().strftime("%H:%M:%S"), theme["label"])
+    up_lbl = color(f"up {uptime}", theme["dim"])
+    th = color(f"[{theme_name}]", theme["dim"])
+    L.append(f"{title} {ts}  {up_lbl}  {th}")
 
-    # ── CPU panel: total + braille graph + per-thread bars ──
-    lines.append(metric_row("CPU", f"{cpu:5.1f}%", sparkline(monitor.history.cpu, max_value=100), theme["cpu"]))
-    for row in braille_graph(monitor.history.cpu, graph_w, graph_h, 100.0):
-        lines.append(" " * 11 + " " * 31 + color(row, theme["cpu"]))
+    # 2: status lights
+    dots = (
+        f"{status_dot(cpu, 60, 85, theme)} CPU "
+        f"{status_dot(ram_pct, 70, 90, theme)} RAM "
+        f"{status_dot(disk_pct, 80, 95, theme)} DSK "
+        f"{status_dot(cpu_temp, 70, 85, theme)} TMP "
+        f"{status_dot(gpu.utilization_percent if gpu else None, 60, 85, theme)} GPU "
+        f"{status_dot((dn_bps + up_bps) / (1024 * 1024), 50, 200, theme)} NET "
+        f"{status_dot(float(tcp_est), 200, 1000, theme)} CONN"
+    )
+    L.append(" " + dots)
+
+    # 3: separator
+    L.append(color("─" * width, theme["dim"]))
+
+    # 4: CPU
+    cpu_spark = sparkline(list(monitor.history.cpu), spark_w, 100.0)
+    L.append(f"CPU  {color(f'{cpu:5.1f}%', theme['cpu'])} "
+             f"[{progress_bar(cpu, bar_w, theme['cpu'], theme['dim'])}] "
+             f"{color(cpu_spark, theme['cpu'])}")
+
+    # 5: per-thread CPU (one line; truncate if needed)
     if per_cpu:
         chunks: List[str] = []
         for i, p in enumerate(per_cpu):
-            chunks.append(f"T{i}:" + color(f"{p:4.0f}%", _per_cpu_color(p, theme)))
-        # Wrap to ~6 entries per row
-        per_row = 6
-        for start in range(0, len(chunks), per_row):
-            lines.append("           " + "  ".join(chunks[start:start + per_row]))
+            c = theme["bad"] if p >= 80 else (theme["warn"] if p >= 50 else theme["good"])
+            chunks.append(f"T{i}:{color(f'{int(p):2d}%', c)}")
+        line = "     " + " ".join(chunks)
+        L.append(truncate(line, width))
 
-    # ── RAM ──
-    lines.append(
-        metric_row(
-            "RAM",
-            f"{ram_percent:5.1f}% ({ram_used:.1f}/{ram_total:.1f} GiB)",
-            sparkline(monitor.history.ram, max_value=100),
-            theme["ram"],
-        )
-    )
-    for row in braille_graph(monitor.history.ram, graph_w, 2, 100.0):
-        lines.append(" " * 11 + " " * 31 + color(row, theme["ram"]))
+    # 6: RAM
+    ram_spark = sparkline(list(monitor.history.ram), spark_w, 100.0)
+    L.append(f"RAM  {color(f'{ram_pct:5.1f}%', theme['ram'])} "
+             f"[{progress_bar(ram_pct, bar_w, theme['ram'], theme['dim'])}] "
+             f"{color(f'{ram_used:.1f}/{ram_total:.1f}G', theme['dim'])}  "
+             f"{color(ram_spark, theme['ram'])}")
 
-    # ── DISK ──
-    lines.append(
-        metric_row(
-            "DISK",
-            f"{disk_percent:5.1f}% ({disk_used:.1f}/{disk_total:.1f} GiB)",
-            sparkline(monitor.history.disk, max_value=100),
-            theme["disk"],
-        )
-    )
-    lines.append(
-        metric_row(
-            "DISK I/O",
-            f"R {read_mb_s:6.1f} MiB/s | W {write_mb_s:6.1f} MiB/s",
-            sparkline(monitor.history.disk, max_value=100),
-            theme["io"],
-        )
-    )
-    lines.append(
-        metric_row(
-            "CPU TEMP",
-            f"{cpu_temp:.1f} C" if cpu_temp is not None else "N/A",
-            sparkline(monitor.history.cpu_temp, max_value=110),
-            theme["temp"],
-        )
-    )
+    # 7: DISK
+    L.append(f"DISK {color(f'{disk_pct:5.1f}%', theme['disk'])} "
+             f"[{progress_bar(disk_pct, bar_w, theme['disk'], theme['dim'])}] "
+             f"{color(f'{disk_used:.0f}/{disk_total:.0f}G', theme['dim'])}  "
+             f"R/W: {color(f'{rd:5.1f}', theme['io'])}/{color(f'{wr:5.1f}', theme['io'])} {color('MiB/s', theme['dim'])}")
 
-    if battery is not None:
-        pct = int(battery["percent"])
-        status = str(battery["status"])
-        bat_str = f"{pct:3d}% {status}"
-        if battery.get("power_w") is not None:
-            bat_str += f" ({battery['power_w']:.1f} W)"
-        if pct < 20:
-            bat_color = theme["bad"]
-        elif pct < 50:
-            bat_color = theme["warn"]
-        else:
-            bat_color = theme["battery"]
-        lines.append(metric_row("BATTERY", bat_str, "", bat_color))
-
-    # ── NETWORK panel ──
-    lines.append("-" * 110)
-    lines.append(color(" NETWORK ", theme["label"]))
-    conn_max = max(list(monitor.history.tcp_conn) + [10.0])
-    conn_spark = sparkline(monitor.history.tcp_conn, width=24, max_value=conn_max)
-    lines.append(
-        f"  {color('▼', theme['net_down'])} Down: {color(format_bytes_per_sec(down_bps), theme['net_down'])}   "
-        f"{color('▲', theme['net_up'])} Up:   {color(format_bytes_per_sec(up_bps), theme['net_up'])}   "
-        f"{color('TCP est.', theme['label'])}: {color(f'{tcp_count:>4}', theme['gpu'])} "
-        f"{color(conn_spark, theme['gpu'])}"
-    )
-    lines.append(
-        f"  {color('Σ', theme['dim'])} {color(format_bytes(rx_total), theme['dim'])} ↓ / "
-        f"{color(format_bytes(tx_total), theme['dim'])} ↑"
-    )
-    # Auto-scale net graphs to current peak
-    net_max = max(list(monitor.history.net_down) + list(monitor.history.net_up) + [1024.0])
-    for row in braille_graph(monitor.history.net_down, graph_w, 2, net_max):
-        lines.append("    " + color(row, theme["net_down"]))
-    for row in braille_graph(monitor.history.net_up, graph_w, 2, net_max):
-        lines.append("    " + color(row, theme["net_up"]))
-
-    # ── GPU ──
-    lines.append("-" * 110)
-    lines.append(color(" GPU ", theme["label"]))
-    if gpu:
-        lines.append(f"Name: {gpu.name}")
-        lines.append(f"Usage: {gpu.utilization_percent:.1f}%")
-        if gpu.memory_used_mb is not None and gpu.memory_total_mb is not None:
-            lines.append(f"VRAM: {gpu.memory_used_mb:.0f}/{gpu.memory_total_mb:.0f} MiB")
-        lines.append(f"Temp: {gpu.temperature_c:.1f} C" if gpu.temperature_c is not None else "Temp: N/A")
-        lines.append(f"Power: {gpu.power_watts:.1f} W" if gpu.power_watts is not None else "Power: N/A")
-        for row in braille_graph(monitor.history.gpu, graph_w, 2, 100.0):
-            lines.append("  " + color(row, theme["gpu"]))
+    # 8: TEMP / BATTERY (combined)
+    temp_str = color(f"{cpu_temp:.0f}°C", theme["temp"]) if cpu_temp is not None else color("N/A", theme["dim"])
+    if bat is not None:
+        bp = int(bat["percent"])
+        bc = theme["bad"] if bp < 20 else (theme["warn"] if bp < 50 else theme["battery"])
+        bat_str = f"BAT {color(f'{bp}%', bc)} {color(str(bat['status']), theme['dim'])}"
     else:
-        lines.append("N/A (requires NVIDIA GPU + nvidia-smi)")
+        bat_str = ""
+    gpu_str = ""
+    if gpu and gpu.utilization_percent is not None:
+        gpu_str = f"GPU {color(f'{gpu.utilization_percent:.0f}%', theme['gpu'])} {color(gpu.name[:18], theme['dim'])}"
+    elif gpu:
+        gpu_str = f"GPU {color(gpu.name[:18], theme['dim'])}"
+    L.append(f"TEMP {temp_str}   {gpu_str}   {bat_str}".strip())
 
-    # ── PROCESSES ──
-    lines.append("-" * 110)
-    lines.append(color(" PROCESSES (top by CPU) ", theme["label"]))
-    lines.append(
-        color(f"  {'NAME':<24}{'PID':>8}  {'CPU%':>6}  {'RAM':>10}", theme["dim"])
+    # 9: NETWORK
+    L.append(
+        f"NET  {color('▼', theme['net_down'])} {color(fmt_bps(dn_bps), theme['net_down'])}   "
+        f"{color('▲', theme['net_up'])} {color(fmt_bps(up_bps), theme['net_up'])}   "
+        f"{color('TCP', theme['label'])} {color(str(tcp_est), theme['gpu'])}   "
+        f"{color('Σ', theme['dim'])} {color(fmt_bytes(rx_total), theme['dim'])}↓ "
+        f"{color(fmt_bytes(tx_total), theme['dim'])}↑"
     )
-    if top_procs:
-        for p in top_procs:
-            name = str(p["name"])[:24]
-            pid = int(p["pid"])
-            cpu_pct = float(p["cpu"])
-            rss_kb = float(p["rss_kb"])
-            cpu_clr = _per_cpu_color(cpu_pct, theme)
-            lines.append(
-                f"  {name:<24}{pid:>8}  "
-                f"{color(f'{cpu_pct:5.1f}%', cpu_clr)}  "
-                f"{color(f'{format_kb(rss_kb):>10}', theme['ram'])}"
-            )
+
+    # 10: separator
+    L.append(color("─" * width, theme["dim"]))
+
+    # 11: PROCESSES header
+    L.append(color(f"  {'PID':>6}  {'CPU%':>5}  {'RSS':>5}  NAME", theme["label"]))
+
+    # 12-16: top 5 processes
+    for p in procs:
+        cpu_pct = float(p["cpu"])
+        cclr = theme["bad"] if cpu_pct >= 80 else (theme["warn"] if cpu_pct >= 50 else theme["good"])
+        L.append(
+            f"  {color(str(p['pid']), theme['dim']):>6}"
+            f"  {color(f'{cpu_pct:4.1f}%', cclr)}"
+            f"  {color(fmt_kb(float(p['rss_kb'])), theme['ram']):>5}"
+            f"  {str(p['name'])[:30]}"
+        )
+    # pad to always-5 process rows so the layout is stable even when fewer processes
+    for _ in range(5 - len(procs)):
+        L.append("")
+
+    # 17: PORTS (one line)
+    if ports:
+        sensitive = {"22", "23", "21", "445", "139", "3389", "5900"}
+        bits = []
+        for p in ports:
+            pc = theme["bad"] if p["port"] in sensitive else theme["good"]
+            bits.append(f"{p['proto']}:{color(p['port'], pc)}({p['proc'][:8]})")
+        ports_line = "PORTS " + "  ".join(bits)
     else:
-        lines.append("  (no processes readable)")
+        ports_line = color("PORTS (install iproute2 for `ss` command)", theme["dim"])
+    L.append(truncate(ports_line, width))
 
-    # ── VOLTAGES ──
-    lines.append("-" * 110)
-    lines.append(color(" VOLTAGES ", theme["label"]))
-    if voltages:
-        for key, val in voltages.items():
-            lines.append(f"{key[-60:]:<60} {val:>7.3f} V")
-    else:
-        lines.append("N/A (install/configure lm-sensors)")
+    # 18: footer
+    L.append(color("─" * width, theme["dim"]))
+    L.append(color(f" Ctrl+C to quit  •  theme={theme_name}  •  --theme to change", theme["dim"]))
 
-    # ── LISTENING PORTS (security panel) ──
-    lines.append("-" * 110)
-    lines.append(color(" LISTENING PORTS ", theme["label"]))
-    if listeners:
-        lines.append(color(f"  {'PROTO':<6}{'PORT':>8}  {'PROCESS':<24}{'PID':>8}", theme["dim"]))
-        sensitive = {"22", "23", "3389", "5900", "445", "139", "21"}
-        for lp in listeners:
-            proto = lp["proto"]
-            port = lp["port"]
-            proc = (lp["proc"] or "?")[:24]
-            pid_str = lp["pid"] or "-"
-            port_clr = theme["bad"] if port in sensitive else theme["good"]
-            port_cell = color(f"{port:>8}", port_clr)
-            lines.append(f"  {proto:<6}{port_cell}  {proc:<24}{pid_str:>8}")
-    else:
-        lines.append(color("  (install iproute2 for `ss` command to enable)", theme["dim"]))
-
-    lines.append("=" * 110)
-    lines.append(color(f" Ctrl+C to quit  [theme: {[k for k,v in THEMES.items() if v is theme][0]}] ", theme["dim"]))
-    return "\n".join(lines)
-
-
-def _check_environment() -> None:
-    """Print hints for optional tools on first run."""
-    hints = []
-    if not shutil.which("nvidia-smi"):
-        hints.append("  - nvidia-smi not found (GPU stats unavailable)")
-    if not shutil.which("sensors"):
-        hints.append("  - lm-sensors not found (install: sudo apt install lm-sensors)")
-    if not os.path.exists("/proc/stat"):
-        hints.append("  - /proc/stat not found — this script requires Linux")
-
-    if hints:
-        print("\n  \033[36mEnvironment check:\033[0m")
-        for h in hints:
-            print(f"  \033[33m{h}\033[0m")
-        print("  \033[90mThese are optional — monitor will work without them.\033[0m\n")
-        time.sleep(1.5)
+    return "\n".join(L)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Real-time terminal system monitor with graphs.")
-    parser.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds")
-    parser.add_argument("--mount", type=str, default="/", help="Disk mount point to monitor")
-    parser.add_argument(
-        "--theme",
-        type=str,
-        default="classic",
-        choices=sorted(THEMES.keys()),
-        help="Color theme",
-    )
+    parser = argparse.ArgumentParser(description="Compact real-time terminal system monitor.")
+    parser.add_argument("--interval", type=float, default=1.0, help="Refresh seconds (default 1.0)")
+    parser.add_argument("--mount", type=str, default="/", help="Disk mount to monitor")
+    parser.add_argument("--theme", choices=sorted(THEMES.keys()), default="classic",
+                        help="Color theme")
+    parser.add_argument("--no-alt-buffer", action="store_true",
+                        help="Don't switch to alt screen buffer (debug)")
     args = parser.parse_args()
-
-    _check_environment()
 
     theme = THEMES[args.theme]
     monitor = Monitor()
     interval = max(0.2, args.interval)
 
+    use_alt = not args.no_alt_buffer
+
+    def _restore() -> None:
+        if use_alt:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+
+    # Handle SIGTERM (and SIGHUP where available) too — not just Ctrl+C —
+    # so the terminal isn't left in alt-buffer mode if the user kills the proc.
+    def _sig_exit(signum, frame):  # noqa: ARG001
+        _restore()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, _sig_exit)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _sig_exit)
+
+    # Entry: switch to alt screen buffer + hide cursor + clear
+    if use_alt:
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+        sys.stdout.flush()
+
     try:
         while True:
-            frame = render_dashboard(monitor, args.mount, theme)
-            sys.stdout.write("\033[2J\033[H")
-            sys.stdout.write(frame)
+            try:
+                term_w = shutil.get_terminal_size((100, 24)).columns
+            except Exception:
+                term_w = 100
+            frame = render(monitor, theme, args.theme, term_w, args.mount)
+            # Per-line clear-to-EOL prevents residual chars from previous frame
+            frame = frame.replace("\n", "\x1b[K\n")
+            # Atomic write: home, frame, clear-to-end-of-screen
+            sys.stdout.write(f"\x1b[H{frame}\x1b[J")
             sys.stdout.flush()
             time.sleep(interval)
     except KeyboardInterrupt:
-        sys.stdout.write("\n")
+        pass
+    finally:
+        _restore()
 
 
 if __name__ == "__main__":
